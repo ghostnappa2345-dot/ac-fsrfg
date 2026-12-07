@@ -16,7 +16,7 @@ namespace acdb {
 namespace {
 
 constexpr wchar_t kClassName[] = L"acdb_hidden";
-constexpr wchar_t kWindowTitle[] = L"ac-dlssg hidden";
+constexpr wchar_t kWindowTitle[] = L"ac-fsrfg hidden";
 constexpr auto kWindowTimeout = std::chrono::seconds(5);
 
 LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {

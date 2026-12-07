@@ -30,7 +30,7 @@ FgGateResult DecideFg(const FgGateInputs& in) {
     if (in.tripleDiag) return Off(kTripleDiagFgReason, false);
     if (!in.supported) return Off("not supported on this adapter", false);
     if (!in.userOn) return Off(UserOffReason(in.userSource), false);
-    if (!in.stateFailure.empty()) return Off("DLSS-G status " + in.stateFailure, false);
+    if (!in.stateFailure.empty()) return Off("FSR FG status " + in.stateFailure, false);
     if (in.stalled) return Off("D3D12 stall", true);
     if (in.windowMinimized) return Off("game window minimized", true);
     if (!in.aspectRefusal.empty()) return Off(in.aspectRefusal, false);
@@ -109,7 +109,7 @@ bool VramGuard::CheckDue(uint64_t frame, unsigned wanted) const {
 VramCheck DecideVram(const VramInputs& in) {
     if (!in.budgetKnown) return VramCheck{};
     if (!in.estimateOk) return CheckVideoMemory(in.budgetBytes, in.usageBytes, 0, in.headroomMib);
-    // The usage already contains what DLSS-G holds; only the growth is new.
+    // The usage already contains what FSR FG holds; only the growth is new.
     if (in.heldBytes > 0 && in.estimateBytes <= in.heldBytes) return VramCheck{};
     return CheckVideoMemory(in.budgetBytes, in.usageBytes, in.estimateBytes - in.heldBytes, in.headroomMib);
 }
@@ -204,15 +204,15 @@ VramHeadroomAction DecideVramHeadroom(bool autoHeadroom, const VramMultiplierDec
 std::string VramHeadroomSwitchLog(unsigned headroomMib, bool saved, const std::string& saveError) {
     const std::string head =
         "fg_vram_headroom_mib=" + std::to_string(headroomMib) + " kept frame generation off; switched to auto";
-    if (saved) return head + " and saved it to ac-dlssg.ini";
-    return head + " until the game is closed; could not save ac-dlssg.ini: " + saveError;
+    if (saved) return head + " and saved it to ac-fsrfg.ini";
+    return head + " until the game is closed; could not save ac-fsrfg.ini: " + saveError;
 }
 
 std::string VramHeadroomSwitchNote(unsigned headroomMib, bool saved, const std::string& saveError) {
     const std::string head = "Video memory setting fixed: fg_vram_headroom_mib was " + std::to_string(headroomMib);
     if (saved) return head + ", now auto (saved). Frame generation is on.";
     return head +
-           ", now auto. Frame generation is on; this applies until the game is closed; could not save ac-dlssg.ini: " +
+           ", now auto. Frame generation is on; this applies until the game is closed; could not save ac-fsrfg.ini: " +
            saveError;
 }
 
@@ -243,7 +243,7 @@ FgMultiplierChoice ChooseFgMultiplier(unsigned requested, uint32_t numFramesToGe
     c.numFramesToGenerate = FramesToGenerate(c.multiplier);
     if (c.multiplier < requested) {
         char buf[96];
-        std::snprintf(buf, sizeof(buf), "%uX requested, Streamline allows up to %uX; using %uX", requested,
+        std::snprintf(buf, sizeof(buf), "%uX requested, this frame generation allows up to %uX; using %uX", requested,
                       c.multiplier, c.multiplier);
         c.note = buf;
     }
@@ -254,81 +254,6 @@ std::string FgMultiplierNote(const std::string& clampNote, const std::string& vr
     if (clampNote.empty()) return vramFallback;
     if (vramFallback.empty()) return clampNote;
     return clampNote + "; " + vramFallback;
-}
-
-std::string MultiplierGpuHint(bool rtx40, bool mfgLoaded, bool maxKnown, uint32_t numFramesToGenerateMax) {
-    if (!maxKnown || numFramesToGenerateMax > 1) return {};
-    if (mfgLoaded) return "MFG-Unlocker is loaded but did not unlock 3X/4X";
-    if (rtx40) return "NVIDIA enables 3X/4X only on RTX 50";
-    return {};
-}
-
-std::string ClampNoteWithHint(const std::string& clampNote, const std::string& hint) {
-    if (clampNote.empty() || hint.empty()) return clampNote;
-    return clampNote + " (" + hint + ")";
-}
-
-MfgLogLine MfgUnlockLogLine(bool rtx40, bool mfgLoaded, uint32_t numFramesToGenerateMax) {
-    MfgLogLine l;
-    const unsigned allowed = ChooseFgMultiplier(4, numFramesToGenerateMax).multiplier;
-    if (mfgLoaded && allowed > 2) {
-        char buf[160];
-        std::snprintf(buf, sizeof(buf),
-                      "Streamline allows up to %uX: MFG-Unlocker lifted NVIDIA's RTX 50-only limit (unofficial)", allowed);
-        l.text = buf;
-        return l;
-    }
-    if (mfgLoaded) {
-        l.warn = true;
-        l.text = "loaded, but Streamline still allows 2X only: MFG-Unlocker did not unlock 3X/4X. The DLSS-G provider "
-                 "(see the \"DLSS-G provider\" line) is probably a version it does not support; its own log is "
-                 "%TEMP%\\RTXMFG-acs-<id>.log";
-        return l;
-    }
-    if (rtx40 && allowed == 2)
-        l.text = "not loaded; NVIDIA enables 3X/4X only on RTX 50, so this RTX 40 runs 2X";
-    return l;
-}
-
-namespace {
-
-std::string DlssgModuleText(const DlssgModuleInfo& m) {
-    switch (m.kind) {
-        case NgxDlssgFile::NgxCache:
-            return "the NVIDIA App's DLSS-G " + m.version + " from the NGX cache (DLSS-FG override), " + m.path;
-        case NgxDlssgFile::DriverStore:
-            return "the driver's own nvngx_dlssg.dll (NVIDIA Smooth Motion's), " + m.path + ", version " + m.version;
-        case NgxDlssgFile::Dll:
-        case NgxDlssgFile::None:
-            break;
-    }
-    return m.path + ", version " + m.version;
-}
-
-}  // namespace
-
-std::string DlssgProviderLine(const std::vector<DlssgModuleInfo>& modules) {
-    if (modules.empty()) return "DLSS-G provider: no DLSS-G is loaded (no nvngx_dlssg.dll and no DLSS-G from the NGX cache)";
-    // The provider: an NGX cache copy, else a DLL that is not the driver's own.
-    size_t provider = modules.size();
-    for (size_t i = 0; i < modules.size() && provider == modules.size(); ++i)
-        if (modules[i].kind == NgxDlssgFile::NgxCache) provider = i;
-    for (size_t i = 0; i < modules.size() && provider == modules.size(); ++i)
-        if (modules[i].kind != NgxDlssgFile::DriverStore) provider = i;
-    if (provider == modules.size()) {
-        std::string line = "DLSS-G provider: only " + DlssgModuleText(modules.front());
-        for (size_t i = 1; i < modules.size(); ++i) line += "; also loaded: " + DlssgModuleText(modules[i]);
-        return line;
-    }
-    std::string line = "DLSS-G provider: " + DlssgModuleText(modules[provider]);
-    for (size_t i = 0; i < modules.size(); ++i)
-        if (i != provider) line += "; also loaded: " + DlssgModuleText(modules[i]);
-    return line;
-}
-
-bool DlssgOptionsDue(bool known, bool lastOn, uint32_t lastFrames, bool sameHints, bool on, uint32_t frames) {
-    if (!known || on != lastOn) return true;
-    return on && (!sameHints || frames != lastFrames);
 }
 
 FgMultiplierTracker::FgMultiplierTracker(unsigned requested)
@@ -392,23 +317,6 @@ bool ReasonThrottle::ShouldLog(const std::string& reason, uint64_t nowMs) {
     }
     last_.emplace(reason, nowMs);
     return true;
-}
-
-std::string DlssgUnsupportedMessage(const std::string& why, SpoofGpu gpu, bool spoofLoaded) {
-    std::string text = "DLSS-G is not supported on this adapter (" + why + ")";
-    switch (gpu) {
-        case SpoofGpu::AmpereSm86:
-            if (!spoofLoaded) text += "; RTX 30 or RTX 2050 (Ampere SM86) needs dlssg_for_sm86 (version.dll) in the game folder";
-            break;
-        case SpoofGpu::TuringRtx:
-            text += spoofLoaded ? "; dlssg_for_sm86 is loaded, but RTX 20 support is experimental: please report this with "
-                                  "ac-dlssg\\collect-logs.bat"
-                                : "; RTX 20 needs dlssg_for_sm86 (version.dll) in the game folder (experimental on RTX 20)";
-            break;
-        case SpoofGpu::None:
-            break;
-    }
-    return text;
 }
 
 std::string DlssgStatusText(uint32_t status) {

@@ -1,3 +1,0 @@
-EXPORTS
-    NVSDK_NGX_D3D11_CreateFeature = FakeNgxAliasedEntry
-    NVSDK_NGX_D3D11_EvaluateFeature = FakeNgxAliasedEntry

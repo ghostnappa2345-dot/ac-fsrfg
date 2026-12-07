@@ -2,7 +2,7 @@
 // Triple-screen diagnostics (1.3.0). Frame generation does not work on triple
 // screens yet; whether and how it can depends on how CSP lays out its DLSS
 // for the three screens, which these logs show. With [debug] triple_diag=1 in
-// ac-dlssg.ini and AC in triple-screen mode (video.ini [CAMERA] MODE=TRIPLE),
+// ac-fsrfg.ini and AC in triple-screen mode (video.ini [CAMERA] MODE=TRIPLE),
 // the bridge proxies the game's swap chain as usual, keeps frame generation
 // off (kTripleDiagFgReason in fg_policy.h) and captures nothing, and
 // bridge.log gets, for kTripleDiagFrames frames from the first DLSS

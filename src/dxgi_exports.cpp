@@ -10,6 +10,8 @@
 #include <dxgi1_6.h>
 
 #include <cstdint>
+#include <cwchar>
+#include <iterator>
 
 #include "bootstrap.h"
 #include "factory_hook.h"
@@ -55,11 +57,32 @@ void HookNewFactory(HRESULT hr, void** factory) noexcept {
     }
 }
 
+// True when the process that loaded this DLL is Assetto Corsa itself
+// (acs.exe, any case). A dxgi.dll that lands next to another program (a stray
+// copy in Downloads, a tool's folder) is loaded there first, ahead of
+// System32. The bridge must stay completely passive in such a process: no
+// bootstrap, no hooks, no panel or camera sections, no log or data folder.
+// Otherwise that process would claim the panel before the game starts.
+bool HostIsGame() noexcept {
+    static const bool isGame = [] {
+        wchar_t path[MAX_PATH * 2] = {};
+        const DWORD n = GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
+        if (n == 0 || n >= std::size(path)) return false;
+        const wchar_t* base = path;
+        for (const wchar_t* p = path; *p; ++p)
+            if (*p == L'\\' || *p == L'/') base = p + 1;
+        return _wcsicmp(base, L"acs.exe") == 0;
+    }();
+    return isGame;
+}
+
 template <typename CreateFn>
 HRESULT CreateFactoryCommon(const char* name, CreateFn&& create, void** factory) noexcept {
     // Our own DXGI calls, and Streamline's, re-enter through ReShade, or
     // directly when we are the process's dxgi.dll: pure pass-through.
     if (IsInternalCall()) return create();
+    // Any other program: forward to System32 and touch nothing.
+    if (!HostIsGame()) return create();
     RunBootstrap();
     const HRESULT hr = create();
     HookNewFactory(hr, factory);
@@ -131,3 +154,22 @@ ACDB_GENERIC_EXPORT(DXGID3D10RegisterLayers, acdb::kNotImpl)
 #undef ACDB_GENERIC_EXPORT
 
 }  // extern "C"
+
+#ifdef ACDB_PRAGMA_EXPORTS
+// Builds without exports.def (MinGW/zig): the same name mapping as .drectve linker
+// directives, which lld reads from the object file.
+#pragma comment(linker, "/EXPORT:CreateDXGIFactory=Bridge_CreateDXGIFactory")
+#pragma comment(linker, "/EXPORT:CreateDXGIFactory1=Bridge_CreateDXGIFactory1")
+#pragma comment(linker, "/EXPORT:CreateDXGIFactory2=Bridge_CreateDXGIFactory2")
+#pragma comment(linker, "/EXPORT:DXGIGetDebugInterface1=Bridge_DXGIGetDebugInterface1")
+#pragma comment(linker, "/EXPORT:DXGIDeclareAdapterRemovalSupport=Bridge_DXGIDeclareAdapterRemovalSupport")
+#pragma comment(linker, "/EXPORT:DXGIDisableVBlankVirtualization=Bridge_DXGIDisableVBlankVirtualization")
+#pragma comment(linker, "/EXPORT:DXGIReportAdapterConfiguration=Bridge_DXGIReportAdapterConfiguration")
+#pragma comment(linker, "/EXPORT:DXGIDumpJournal=Bridge_DXGIDumpJournal")
+#pragma comment(linker, "/EXPORT:CompatValue=Bridge_CompatValue")
+#pragma comment(linker, "/EXPORT:CompatString=Bridge_CompatString")
+#pragma comment(linker, "/EXPORT:DXGID3D10CreateDevice=Bridge_DXGID3D10CreateDevice")
+#pragma comment(linker, "/EXPORT:DXGID3D10CreateLayeredDevice=Bridge_DXGID3D10CreateLayeredDevice")
+#pragma comment(linker, "/EXPORT:DXGID3D10GetLayeredDeviceSize=Bridge_DXGID3D10GetLayeredDeviceSize")
+#pragma comment(linker, "/EXPORT:DXGID3D10RegisterLayers=Bridge_DXGID3D10RegisterLayers")
+#endif

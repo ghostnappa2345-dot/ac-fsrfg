@@ -16,7 +16,7 @@
 
 namespace acdb {
 
-constexpr wchar_t kCameraSectionName[] = L"Local\\AcDlssg.Camera.v1";
+constexpr wchar_t kCameraSectionName[] = L"Local\\AcFsrfg.Camera.v1";
 // Larger than the layout, so a later layout version still fits a section the
 // DLL created. An existing section keeps its size when opened again.
 constexpr DWORD kCameraSectionSize = 4096;

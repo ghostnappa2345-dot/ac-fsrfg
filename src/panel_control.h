@@ -11,19 +11,21 @@
 
 namespace acdb {
 
-// What the panel can change: the DLSS-G switch the hotkey toggles too, the
+// What the panel can change: the FSR FG switch the hotkey toggles too, the
 // two camera switches of spec 6.7 and the multiplier (2X/3X/4X buttons).
 struct PanelSettings {
     bool fgUserOn = false;
     bool flipHandedness = false;  // camera_flip_handedness
     bool negateSide = false;      // camera_negate_side
     unsigned multiplier = 2;      // the multiplier asked for (FgMultiplier().requested)
+    unsigned backend = 1;         // PanelBackend: fg_backend as in ac-fsrfg.ini (kPanelBackendFsr / kPanelBackendXefg)
 };
 
 struct ControlRequest {
     uint32_t counter = 0;   // requestCounter
     PanelSettings desired;  // the state of every switch the app wants, not only the one clicked (not the multiplier)
     uint32_t desiredMultiplier = 0;  // 2..4, or 0 (anything else too): keep the current multiplier
+    uint32_t desiredBackend = 0;     // PanelBackend 1 or 2, or 0 (anything else too): keep the current choice
     bool saveAsDefault = false;
 };
 
@@ -36,7 +38,8 @@ struct ControlDecision {
     bool flipChanged = false;
     bool negateChanged = false;
     bool multiplierChanged = false;  // a valid desiredMultiplier that differs from the current one
-    bool save = false;           // write SavedDefaultKeys(next) into ac-dlssg.ini
+    bool backendChanged = false;     // a valid desiredBackend that differs from the current choice
+    bool save = false;           // write SavedDefaultKeys(next) into ac-fsrfg.ini
     PanelSettings next;          // the settings after the request (current when !apply)
 };
 
@@ -50,9 +53,16 @@ struct ControlDecision {
 ControlDecision DecideControl(uint32_t lastApplied, const ControlRequest& request, const PanelSettings& current);
 
 // "Save as default": start_with_fg, camera_flip_handedness and
-// camera_negate_side of the [bridge] section, as "0" or "1", and
-// fg_multiplier as "2", "3" or "4".
+// camera_negate_side of the [bridge] section, as "0" or "1", fg_multiplier as
+// "2", "3" or "4", and fg_backend as "fsr" or "xefg".
 IniKeyValues SavedDefaultKeys(const PanelSettings& settings);
+
+// A change of the frame generation library: fg_backend alone, written at once.
+IniKeyValues SavedBackendKeys(unsigned backend);
+
+// StatusLayout::restartNote after the library was changed (backend is the new
+// choice, saveOk whether ac-fsrfg.ini took it): it applies at the next start.
+std::string PanelBackendNote(unsigned backend, bool saveOk, const std::string& error);
 
 // StatusLayout::fgMultMax: 0 while Streamline's numFramesToGenerateMax is
 // not known (the window keeps every button usable), else the highest
@@ -64,27 +74,27 @@ uint32_t PanelMultiplierMax(bool maxKnown, uint32_t numFramesToGenerateMax);
 // "Save as default" (saved and saveOk) sets "Saved. start_with_fg and the
 // other saved switches apply the next time the game starts.", and the note
 // stays for the rest of the session; otherwise current is kept. The panel's
-// live switches (DLSS-G, the multiplier and the camera switches) apply at
+// live switches (FSR FG, the multiplier and the camera switches) apply at
 // once and need no restart.
 std::string PanelRestartNote(const std::string& current, bool saved, bool saveOk);
 
-// The status record's reason: "on" while DLSS-G is on; else, while the
+// The status record's reason: "on" while FSR FG is on; else, while the
 // user's switch is off, userOffReason (the switch is what the panel changes,
-// whatever else would keep DLSS-G off too); else the gate's reason of the
+// whatever else would keep FSR FG off too); else the gate's reason of the
 // last frame; else "off".
 std::string PanelReason(bool fgOn, bool userOn, const std::string& userOffReason, const std::string& gateReason);
 
 // PanelReason's gateReason: the gate's reason of the last decided frame,
-// except during a D3D12 stall (spec 6.4), which switches DLSS-G off outside
+// except during a D3D12 stall (spec 6.4), which switches FSR FG off outside
 // the gate and skips every frame's decision: then "D3D12 stall", unless the
-// adapter cannot run DLSS-G at all (supported false keeps that reason).
+// adapter cannot run FSR FG at all (supported false keeps that reason).
 std::string PanelGateReason(bool supported, bool stalled, const std::string& lastFrameReason);
 
-// StatusLayout::fgPaused for one statistics second: DLSS-G was on for at
+// StatusLayout::fgPaused for one statistics second: FSR FG was on for at
 // least half of its Presents (so not the second of an enable), slDLSSGGetState
 // has answered (stateAnswered), and Streamline generated no frame. Streamline
 // pauses interpolation while the game window is not focused, with the mode
-// still eOn ("DLSS-G disabled: window not focused" in sl.log).
+// still eOn ("FSR FG disabled: window not focused" in sl.log).
 bool FgPausedInSecond(uint32_t presents, uint32_t fgFrames, uint64_t generated, bool stateAnswered);
 
 // The hotkey as the panel shows it: "Ctrl+F10", "Ctrl+Shift+G", "Alt+5".

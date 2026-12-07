@@ -16,6 +16,7 @@ ControlRequest ControlRequestFrom(const ControlLayout& layout) {
     r.desired.negateSide = layout.cameraNegateSide != 0;
     r.saveAsDefault = layout.saveAsDefault != 0;
     r.desiredMultiplier = layout.desiredMultiplier;
+    r.desiredBackend = layout.desiredBackend;
     return r;
 }
 
@@ -27,10 +28,14 @@ ControlDecision DecideControl(uint32_t lastApplied, const ControlRequest& reques
     d.next = request.desired;
     d.next.multiplier = request.desiredMultiplier >= 2 && request.desiredMultiplier <= 4 ? request.desiredMultiplier
                                                                                        : current.multiplier;
+    d.next.backend = request.desiredBackend == kPanelBackendFsr || request.desiredBackend == kPanelBackendXefg
+                         ? request.desiredBackend
+                         : current.backend;
     d.fgChanged = request.desired.fgUserOn != current.fgUserOn;
     d.flipChanged = request.desired.flipHandedness != current.flipHandedness;
     d.negateChanged = request.desired.negateSide != current.negateSide;
     d.multiplierChanged = d.next.multiplier != current.multiplier;
+    d.backendChanged = d.next.backend != current.backend;
     d.save = request.saveAsDefault;
     return d;
 }
@@ -41,7 +46,18 @@ IniKeyValues SavedDefaultKeys(const PanelSettings& settings) {
         {"camera_flip_handedness", settings.flipHandedness ? "1" : "0"},
         {"camera_negate_side", settings.negateSide ? "1" : "0"},
         {"fg_multiplier", std::to_string(settings.multiplier)},
+        {"fg_backend", settings.backend == kPanelBackendXefg ? "xefg" : "fsr"},
     };
+}
+
+IniKeyValues SavedBackendKeys(unsigned backend) {
+    return {{"fg_backend", backend == kPanelBackendXefg ? "xefg" : "fsr"}};
+}
+
+std::string PanelBackendNote(unsigned backend, bool saveOk, const std::string& error) {
+    const char* name = backend == kPanelBackendXefg ? "Intel XeFG" : "AMD FSR";
+    if (!saveOk) return std::string("Could not save the frame generation choice (") + name + "): " + error;
+    return std::string("Saved. ") + name + " frame generation is used the next time the game starts.";
 }
 
 uint32_t PanelMultiplierMax(bool maxKnown, uint32_t numFramesToGenerateMax) {

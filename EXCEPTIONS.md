@@ -1,6 +1,6 @@
 # Exceptions to the GPL-3.0
 
-ac-dlssg is licensed under the GNU General Public License version 3 (see LICENSE) with the two exceptions below. They are copied unchanged from [open-shaders](https://github.com/alandtse/open-shaders/blob/dev/EXCEPTIONS.md), whose Skyrim frame generation design this project follows. Together they allow ac-dlssg to be combined with Assetto Corsa (`acs.exe`), Custom Shaders Patch, ReShade, and NVIDIA's Streamline and NGX binaries.
+ac-fsrfg is licensed under the GNU General Public License version 3 (see LICENSE) with the two exceptions below. They are copied unchanged from [open-shaders](https://github.com/alandtse/open-shaders/blob/dev/EXCEPTIONS.md), whose Skyrim frame generation design this project follows. Together they allow ac-fsrfg (a derivative of ac-dlssg by flopsy2iqq) to be combined with Assetto Corsa (`acs.exe`), Custom Shaders Patch, ReShade, OptiScaler and AMD's FidelityFX binaries.
 
 ---
 

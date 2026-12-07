@@ -15,14 +15,11 @@
 #include "gpu_info.h"
 #include "internal_call.h"
 #include "log.h"
-#include "mfg_loader.h"
+#include "ffx_runtime.h"
+#include "xefg_runtime.h"
 #include "module_version.h"
-#include "nvpresent.h"
-#include "spoof_loader.h"
 #include "panel_control.h"
 #include "panel_status.h"
-#include "smooth_motion.h"
-#include "streamline_runtime.h"
 #include "system_dxgi.h"
 #include "triple_diag.h"
 
@@ -34,6 +31,15 @@ namespace {
 std::atomic<HMODULE> g_module{nullptr};
 std::once_flag g_once;
 BootstrapState g_state;  // written once inside g_once, read-only afterwards
+
+std::wstring ToWide(const std::string& u) {
+    if (u.empty()) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, u.data(), static_cast<int>(u.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring w(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, u.data(), static_cast<int>(u.size()), w.data(), n);
+    return w;
+}
 
 std::string ToUtf8(const std::wstring& w) {
     if (w.empty()) return {};
@@ -108,58 +114,14 @@ bool SamePathNoCase(const std::wstring& a, const std::wstring& b) {
                                               static_cast<int>(b.size()), TRUE) == CSTR_EQUAL;
 }
 
-std::string Drs(const DrsValue& v) {
-    if (!v.found) return "unset";
-    char buf[16];
-    std::snprintf(buf, sizeof(buf), "%lu", static_cast<unsigned long>(v.value));
-    return buf;
-}
-
-void LogDriverProfile(const DriverProfileReport& r, const std::vector<DriverProfileNote>& notes) {
-    if (!r.nvapi_ok) {
-        LOGI("driver profile: not read: %s", r.error.c_str());
-    } else {
-        const std::string profile =
-            r.app_profile.empty()
-                ? std::string("(none)")
-                : "\"" + ToUtf8(r.app_profile) + "\"" +
-                      (r.app_profile_predefined
-                           ? (IsForeignPredefinedProfile(r.app_profile, true) ? " (another game's predefined profile)"
-                                                                               : " (predefined by NVIDIA)")
-                           : " (user-defined)");
-        LOGI("driver profile: app profile %s; 0x%08X (DLSS-G override mode) app=%s global=%s; 0x%08X (Streamline "
-             "override) app=%s global=%s; 0x%08X (DLSS-FG override) app=%s global=%s; 0x%08X (Smooth Motion - "
-             "Enabled APIs) app=%s global=%s",
-             profile.c_str(), kDrsNgxDlssgMode, Drs(r.dlssg_mode_app).c_str(), Drs(r.dlssg_mode_base).c_str(),
-             kDrsSlDlssOverride, Drs(r.sl_override_app).c_str(), Drs(r.sl_override_base).c_str(),
-             kDrsNgxDlssFgOverride, Drs(r.fg_override_app).c_str(), Drs(r.fg_override_base).c_str(),
-             kDrsSmoothMotionApis, Drs(r.smooth_motion_apis_app).c_str(), Drs(r.smooth_motion_apis_base).c_str());
-    }
-    for (const DriverProfileNote& n : notes) {
-        if (n.kind == DriverNoteKind::Warning) {
-            LOGW("driver profile: %s", n.text.c_str());
-        } else {
-            LOGI("driver profile: %s", n.text.c_str());
-        }
-    }
-    // Diagnostics (GitHub issue 10): every setting of the game's profile and
-    // the global profile's non-default ones, to see whether the driver
-    // attaches its own frame generation to the game.
-    if (!r.nvapi_ok && r.app_settings.empty() && r.base_settings.empty()) return;
-    if (!r.settings_error.empty()) LOGI("diag: driver profile settings not listed fully: %s", r.settings_error.c_str());
-    LOGI("diag: driver profile: %zu settings in the app profile, %zu non-default ones in the global profile",
-         r.app_settings.size(), r.base_settings.size());
-    for (const DrsSetting& s : r.app_settings) LOGI("diag:   app %s", DrsSettingText(s).c_str());
-    for (const DrsSetting& s : r.base_settings) LOGI("diag:   global %s", DrsSettingText(s).c_str());
-}
-
-// Every adapter, in DXGI's order, for PredictRenderAdapter.
-std::vector<AdapterId> LogAdapters() {
-    std::vector<AdapterId> list;
+// Every adapter, in DXGI's order. Returns how many AMD adapters there are (logging only; the
+// adapter CSP renders on is decided per swap chain).
+unsigned LogAdapters() {
+    unsigned amdCount = 0;
     const SystemDxgi& sys = GetSystemDxgi();
     if (!sys.CreateDXGIFactory1) {
         LOGW("adapters: System32 dxgi.dll or its CreateDXGIFactory1 is not available");
-        return list;
+        return 0;
     }
     InternalCallScope internal;
     ComPtr<IDXGIFactory1> factory;
@@ -167,7 +129,7 @@ std::vector<AdapterId> LogAdapters() {
         sys.CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(factory.GetAddressOf()));
     if (FAILED(hr) || !factory) {
         LOGW("adapters: CreateDXGIFactory1 failed (0x%08lX)", static_cast<unsigned long>(hr));
-        return list;
+        return 0;
     }
     UINT i = 0;
     for (; i < 64; ++i) {
@@ -183,30 +145,28 @@ std::vector<AdapterId> LogAdapters() {
             LOGW("adapter %u: GetDesc1 failed", i);
             continue;
         }
-        list.push_back({d.VendorId, d.DeviceId, (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0, ToUtf8(d.Description)});
+        if (VendorFromId(d.VendorId) == GpuVendor::Amd && !(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) ++amdCount;
         LARGE_INTEGER umd{};
         const bool haveUmd = SUCCEEDED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umd));
-        const std::string driver = haveUmd ? DriverVersionText(d.VendorId, umd.QuadPart) : std::string("unknown");
+        const std::string driver = haveUmd ? DriverVersionText(umd.QuadPart) : std::string("unknown");
         LOGI("adapter %u: %s, vendor 0x%04X device 0x%04X subsys 0x%08X rev %u, LUID %08lX:%08lX, %s%s%s, "
              "%llu MB dedicated, driver %s",
              i, ToUtf8(d.Description).c_str(), d.VendorId, d.DeviceId, d.SubSysId, d.Revision,
              static_cast<unsigned long>(d.AdapterLuid.HighPart), static_cast<unsigned long>(d.AdapterLuid.LowPart),
-             ArchName(ArchFromIds(d.VendorId, d.DeviceId)),
-             SpoofGpuLogTag(SpoofGpuOf(d.VendorId, d.DeviceId, ToUtf8(d.Description))),
+             VendorName(VendorFromId(d.VendorId)), "",
              (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) ? ", software" : "",
              static_cast<unsigned long long>(d.DedicatedVideoMemory / (1024 * 1024)), driver.c_str());
-        // Hybrid (Optimus) diagnostics, for the log only: decisions use the
-        // LUID of CSP's device, never an adapter's position or its outputs.
+        // Outputs per adapter, for the log only: decisions use the LUID of CSP's
+        // device, never an adapter's position or its outputs.
         UINT outputs = 0;
         for (ComPtr<IDXGIOutput> o; outputs < 64 && SUCCEEDED(adapter->EnumOutputs(outputs, &o)); o.Reset()) ++outputs;
-        LOGI("adapter %u D3DKMT: %s", i, AdapterKmtText(QueryAdapterKmt(d.AdapterLuid), outputs).c_str());
-        if (d.VendorId == 0x10DE && haveUmd) {
-            for (const std::string& w : NvidiaDriverWarnings(NvidiaDriverVersion(umd.QuadPart)))
-                LOGW("adapter %u: %s", i, w.c_str());
-        }
+        LOGI("adapter %u: %u output(s)", i, outputs);
     }
     if (i == 0) LOGW("adapters: none found");
-    return list;
+    if (i != 0 && amdCount == 0)
+        LOGW("adapters: no AMD GPU found; AMD FSR frame generation runs on any D3D12 GPU, but ac-fsrfg is tuned "
+             "for Radeon");
+    return amdCount;
 }
 
 void LogCompatInputs(const CompatInputs& c) {
@@ -223,8 +183,8 @@ void LogCompatInputs(const CompatInputs& c) {
     LOGI("compat: video.ini AASAMPLES=%s WIDTH=%s HEIGHT=%s [CAMERA] MODE=%s", Opt(c.aasamples).c_str(),
          Opt(c.video_width).c_str(), Opt(c.video_height).c_str(),
          c.camera_mode ? c.camera_mode->c_str() : "unset");
-    LOGI("compat: HAGS registry fallback (HwSchMode) %s, used only when D3DKMT cannot answer for the render "
-         "adapter; DLSS 5 Bridge %s, renodx-dlss5.addon64 %s",
+    LOGI("compat: HAGS registry (HwSchMode) %s (logged only; frame generation does not require it); DLSS 5 "
+         "Bridge %s, renodx-dlss5.addon64 %s",
          c.hags_on ? "on" : "off", c.dlss5_bridge_loaded ? (c.dlss5_bridge_file + " loaded").c_str() : "not loaded",
          c.renodx_dlss5_loaded ? "loaded" : "not loaded");
 }
@@ -256,11 +216,17 @@ void SetUpPanel(const BootstrapState& s) {
         st.startWithFg = c.start_with_fg ? 1u : 0u;
         st.cameraFlipHandedness = c.camera_flip_handedness ? 1u : 0u;
         st.cameraNegateSide = c.camera_negate_side ? 1u : 0u;
-        st.spoofLoaded = s.spoof_panel;
-        st.rtx40 = s.predicted_rtx40 ? 1u : 0u;
-        st.mfgUnlockerLoaded = s.mfg_loaded ? 1u : 0u;
-        st.driverWarning = DriverNotesPanelCode(s.driver_notes);
-        CopyText(st.warning, DriverNotesPanelText(s.driver_notes));
+        // NVIDIA-only fields of the panel layout stay 0.
+        st.spoofLoaded = 0;
+        st.rtx40 = 0;
+        st.mfgUnlockerLoaded = 0;
+        st.driverWarning = 0;
+        // The frame generation library: what ac-fsrfg.ini chooses (the next start), what runs, and why not
+        // the chosen one.
+        st.fgBackendChosen = c.fg_backend == FgBackendChoice::XeFg ? kPanelBackendXefg : kPanelBackendFsr;
+        st.fgBackendActive = s.backend ? (s.backend == &XeFgRuntime::Get() ? kPanelBackendXefg : kPanelBackendFsr)
+                                       : kPanelBackendNone;
+        CopyText(st.backendNote, s.backend_note);
         CopyText(st.hotkey, hotkey);
         CopyText(st.reason, reason);
         CopyText(st.stateReason, reason);
@@ -272,9 +238,9 @@ void SetUpPanel(const BootstrapState& s) {
 void Run(BootstrapState* s) {
     const std::wstring exe = ModuleFileName(nullptr);
     s->game_dir = ParentDir(exe);
-    s->data_dir = s->game_dir.empty() ? std::wstring(L"ac-dlssg") : s->game_dir + L"\\ac-dlssg";
+    s->data_dir = s->game_dir.empty() ? std::wstring(L"ac-fsrfg") : s->game_dir + L"\\ac-fsrfg";
 
-    const std::wstring iniPath = s->data_dir + L"\\ac-dlssg.ini";
+    const std::wstring iniPath = s->data_dir + L"\\ac-fsrfg.ini";
     s->config_path = iniPath;
     const bool iniFound = FileExists(iniPath);
     s->config = LoadConfig(iniPath);
@@ -287,6 +253,7 @@ void Run(BootstrapState* s) {
     LogOpen(logPath, s->config.log_level);
 
     LOGI("%s", BannerLine().c_str());
+    LOGI("a fork of ac-dlssg by flopsy2iqq (GPL-3.0): https://github.com/flopsy2iqq/ac-dlssg");
     LOGI("host: %s (pid %lu)", ToUtf8(exe).c_str(), GetCurrentProcessId());
     const HMODULE bridge = g_module.load();
     const std::wstring bridgePath = bridge ? ModuleFileName(bridge) : std::wstring();
@@ -300,7 +267,6 @@ void Run(BootstrapState* s) {
              ToUtf8(sep == std::wstring::npos ? bridgePath : bridgePath.substr(sep + 1)).c_str());
     }
     LOGI("Windows %s", WindowsBuild().c_str());
-    LOGI("smooth motion: %s at bridge init", NvPresentLoadedText().c_str());
     if (const HMODULE version = GetModuleHandleW(L"version.dll"))
         LOGI("version.dll loaded from %s, version %s", ToUtf8(ModuleFileName(version)).c_str(),
              ModuleVersionText(version).c_str());
@@ -326,18 +292,18 @@ void Run(BootstrapState* s) {
          c.enabled ? 1 : 0, c.start_with_fg ? 1 : 0, c.hotkey.ctrl ? "ctrl+" : "", c.hotkey.shift ? "shift+" : "",
          c.hotkey.alt ? "alt+" : "", c.hotkey.vk, c.max_frame_latency, LevelName(c.log_level));
     LOGI("config: camera_flip_handedness=%d camera_negate_side=%d proxy_without_fg=%d tag_without_fg=%d "
-         "fg_vram_headroom_mib=%s spoof_load_any=%d fg_multiplier=%u mfg_unlocker=%d",
+         "fg_vram_headroom_mib=%s fg_multiplier=%u",
          c.camera_flip_handedness ? 1 : 0, c.camera_negate_side ? 1 : 0, c.proxy_without_fg ? 1 : 0,
          c.tag_without_fg ? 1 : 0,
-         c.fg_vram_headroom_auto ? "auto" : std::to_string(c.fg_vram_headroom_mib).c_str(),
-         c.spoof_load_any ? 1 : 0, c.fg_multiplier, c.mfg_unlocker ? 1 : 0);
+         c.fg_vram_headroom_auto ? "auto" : std::to_string(c.fg_vram_headroom_mib).c_str(), c.fg_multiplier);
+    LOGI("config: fsr_jitter_sign=%g fsr_flip_mv=%d fsr_async_compute=%d", static_cast<double>(c.fsr_jitter_sign),
+         c.fsr_flip_mv ? 1 : 0, c.fsr_async_compute ? 1 : 0);
+    LOGI("config: ffx_bypass_hooks=%d amdxc_unhook=%d factory_isolate=%d fg_provider=%d (-1 = auto)",
+         c.ffx_bypass_hooks ? 1 : 0, c.amdxc_unhook ? 1 : 0, c.factory_isolate ? 1 : 0, c.fg_provider);
     LOGI("config: [debug] triple_diag=%d [experimental] triple_fg=%d", c.triple_diag ? 1 : 0, c.triple_fg ? 1 : 0);
     for (const auto& w : c.warnings) LOGW("config: %s", w.c_str());
 
-    const PredictedAdapter renderAdapter = PredictRenderAdapter(LogAdapters());
-    const GpuArch renderArch =
-        renderAdapter.known ? ArchFromIds(renderAdapter.vendor, renderAdapter.device) : GpuArch::Unknown;
-    s->predicted_rtx40 = renderArch == GpuArch::Ada;
+    LogAdapters();
 
     s->docs_ac_dir = DocumentsAcDir();
     LOGI("game dir: %s", ToUtf8(s->game_dir).c_str());
@@ -370,176 +336,70 @@ void Run(BootstrapState* s) {
                  s->compat.camera_mode ? s->compat.camera_mode->c_str() : "unset");
         }
     }
-    // In VR the bridge starts nothing (Streamline, MFG-Unlocker, the camera
-    // section), as when it is disabled.
+    // In VR the bridge starts nothing (FidelityFX, the camera section), as
+    // when it is disabled.
     const BridgeStart plan = PlanBridgeStart(c.enabled, s->compat);
     if (plan.vr) LOGI("bridge: stays off for this session: %s", plan.reason.c_str());
 
-    // Spoof: dlssg_for_sm86's version.dll next to acs.exe (spec 10). On
-    // Windows 11 25H2 the process can bind VERSION.dll to System32 before
-    // acs.exe's own import; then the pinned spoof is loaded here, before slInit.
-    // A game-folder version.dll is identified first (issue 2): the pinned
-    // spoof by its hash, a copy of MFG-Unlocker by its export, else unknown.
-    {
-        SpoofInputs si;
-        si.allow_any = s->config.spoof_load_any;
-        const std::wstring gameFile = s->game_dir + L"\\version.dll";
-        if (const HMODULE version = GetModuleHandleW(L"version.dll")) {
-            si.version_loaded = true;
-            si.loaded_path = ModuleFileName(version);
-            si.loaded_from_game_dir = SamePathNoCase(ParentDir(si.loaded_path), s->game_dir);
-            if (si.loaded_from_game_dir) {
-                si.loaded_is_mfg = GetProcAddress(version, kMfgQueryExport) != nullptr;
-                std::string hashErr;
-                if (!Sha256File(si.loaded_path, &si.loaded_sha256, &hashErr))
-                    LOGW("spoof: could not hash %s: %s", ToUtf8(si.loaded_path).c_str(), hashErr.c_str());
-            }
-        }
-        si.game_file_exists = GetFileAttributesW(gameFile.c_str()) != INVALID_FILE_ATTRIBUTES;
-        if (si.game_file_exists && !si.loaded_from_game_dir) {
-            std::string hashErr;
-            if (!Sha256File(gameFile, &si.game_file_sha256, &hashErr))
-                LOGW("spoof: could not hash %s: %s", ToUtf8(gameFile).c_str(), hashErr.c_str());
-            std::string probeErr;
-            si.game_file_is_mfg = FileExportsName(gameFile, kMfgQueryExport, &probeErr);
-            if (!probeErr.empty())
-                LOGW("spoof: could not read the exports of %s: %s", ToUtf8(gameFile).c_str(), probeErr.c_str());
-        }
-        const SpoofDecision d = DecideSpoof(si);
-        switch (d.action) {
-            case SpoofAction::AlreadyLoaded:
-                s->spoof_loaded = true;
-                s->spoof_panel = SpoofPanelCode(d);
-                LOGI("spoof: %s", d.reason.c_str());
-                break;
-            case SpoofAction::NotPresent:
-            case SpoofAction::NotTheSpoof:
-                LOGI("spoof: %s", d.reason.c_str());
-                break;
-            case SpoofAction::Refused:
-                LOGW("spoof: %s", d.reason.c_str());
-                break;
-            case SpoofAction::LoadExplicitly:
-                if (!plan.start) {
-                    LOGI("spoof: %s; not done: %s", d.reason.c_str(), plan.reason.c_str());
-                    break;
-                }
-                LOGI("spoof: %s", d.reason.c_str());
-                std::string loadErr;
-                if (LoadSpoofModule(gameFile, &loadErr)) {
-                    s->spoof_loaded = true;
-                    s->spoof_panel = SpoofPanelCode(d);
-                    LOGI("spoof: loaded %s explicitly", ToUtf8(gameFile).c_str());
-                } else {
-                    LOGW("spoof: loading %s failed: %s", ToUtf8(gameFile).c_str(), loadErr.c_str());
-                }
-                break;
-        }
-    }
-
-    // MFG-Unlocker on an RTX 40: the pinned copy the installer put into
-    // data_dir\mfg, by full path, before NVAPI and Streamline's interposer
-    // are loaded, so that it sees sl.dlss_g and nvngx_dlssg arrive. Never in VR.
-    if (plan.vr) {
-        LOGI("mfg-unlocker: not loaded: %s", plan.reason.c_str());
-    } else {
-        MfgInputs mi;
-        mi.enabled = c.enabled;
-        mi.configured = c.mfg_unlocker;
-        const std::wstring mfgPath = MfgPath(s->data_dir);
-        mi.file_exists = FileExists(mfgPath);
-        if (mi.file_exists) {
-            std::string hashErr;
-            if (!Sha256File(mfgPath, &mi.file_sha256, &hashErr))
-                LOGW("mfg-unlocker: could not hash %s: %s", ToUtf8(mfgPath).c_str(), hashErr.c_str());
-        }
-        mi.render_adapter_known = renderAdapter.known;
-        mi.render_arch = renderArch;
-        mi.render_adapter = renderAdapter.name;
-        mi.spoof_loaded = s->spoof_loaded;
-        mi.spoof_unidentified = s->spoof_panel == kPanelSpoofUnidentified;
-        mi.other_copy_loaded = FindLoadedMfgCopy(&mi.other_copy_path);
-        const MfgDecision d = DecideMfg(mi);
-        switch (d.action) {
-            case MfgAction::NotInstalled:
-                LOGI("mfg-unlocker: %s", d.reason.c_str());
-                break;
-            case MfgAction::Skip:
-                if (d.warn) {
-                    LOGW("mfg-unlocker: %s", d.reason.c_str());
-                } else {
-                    LOGI("mfg-unlocker: %s", d.reason.c_str());
-                }
-                break;
-            case MfgAction::AlreadyLoaded:
-                s->mfg_loaded = true;
-                LOGI("mfg-unlocker: %s", d.reason.c_str());
-                break;
-            case MfgAction::Load: {
-                LOGI("mfg-unlocker: %s", d.reason.c_str());
-                double ms = 0;
-                std::string loadErr;
-                if (const HMODULE m = LoadMfgModule(mfgPath, &ms, &loadErr)) {
-                    s->mfg_loaded = true;
-                    LOGI("mfg-unlocker: %s",
-                         MfgLoadedLine(ToUtf8(mfgPath), ms, ModuleVersionText(m),
-                                       GetProcAddress(m, kMfgQueryExport) != nullptr)
-                             .c_str());
-                } else {
-                    LOGW("mfg-unlocker: loading %s failed after %.0f ms: %s; frame generation stays at 2X",
-                         ToUtf8(mfgPath).c_str(), ms, loadErr.c_str());
-                }
-                break;
-            }
-        }
-    }
-
-    // Driver profile before any D3D device exists (spec 6.8). Another DLSS-G
-    // than ac-dlssg\sl's is a problem only for the add-ons tied to it.
-    s->driver_profile = ReadDriverProfile(exe);
-    DriverProfileContext dpc;
-    const bool spoofGpu = renderAdapter.known &&
-                          SpoofGpuOf(renderAdapter.vendor, renderAdapter.device, renderAdapter.name) != SpoofGpu::None;
-    if (s->spoof_loaded || spoofGpu) {
-        dpc.pinned_dlssg_user = "dlssg_for_sm86";
-    } else if (s->mfg_loaded) {
-        dpc.pinned_dlssg_user = "MFG-Unlocker";
-    }
-    s->driver_notes = DriverProfileNotes(s->driver_profile, dpc);
-    LogDriverProfile(s->driver_profile, s->driver_notes);
-    // What the Smooth Motion reason says (compat rule 0, review finding B-10).
-    s->compat.sm_profile = ToUtf8(s->driver_profile.app_profile);
-    s->compat.sm_profile_foreign =
-        IsForeignPredefinedProfile(s->driver_profile.app_profile, s->driver_profile.app_profile_predefined);
-    s->compat.sm_dx11_excluded = SmoothMotionDx11Excluded(s->driver_profile);
-
-    // Streamline is loaded only for an enabled bridge outside VR: disabled
-    // means the game runs as without the mod.
+    // The FidelityFX runtime is loaded only for an enabled bridge outside VR:
+    // disabled means the game runs as without the mod. Its two DLLs sit in
+    // <data_dir>\amd (amd_fidelityfx_loader_dx12.dll and
+    // amd_fidelityfx_framegeneration_dx12.dll).
     if (plan.start) {
         // Spec 6.6: the camera section exists before CSP's Lua app opens it.
         std::string camErr;
         if (CameraChannel::Get().Create(&camErr)) {
             LOGI("camera: section %s created", ToUtf8(CameraChannel::Get().SectionName()).c_str());
         } else {
-            LOGW("camera: %s; DLSS-G gets no camera", camErr.c_str());
+            LOGW("camera: %s; frame generation gets no camera", camErr.c_str());
         }
-        const std::wstring slDir = s->data_dir + L"\\sl";
-        s->streamline_ok = StreamlineRuntime::Get().Init(slDir, s->data_dir + L"\\logs", &s->streamline_error);
-        if (s->streamline_ok) {
-            LOGI("Streamline: initialised from %s", ToUtf8(slDir).c_str());
+        const std::wstring ffxDir = s->data_dir + L"\\amd";
+        FfxRuntime::Get().SetOptions(c.ffx_bypass_hooks, c.fg_provider, c.amdxc_unhook);
+        s->ffx_ok = FfxRuntime::Get().Init(ffxDir, &s->ffx_error);
+        if (s->ffx_ok) {
+            LOGI("FidelityFX: loaded from %s", ToUtf8(ffxDir).c_str());
         } else {
-            LOGW("Streamline: not available: %s", s->streamline_error.c_str());
+            LOGW("FidelityFX: not available: %s", s->ffx_error.c_str());
         }
+        // The frame generation backend: AMD FSR unless fg_backend=xefg asks for Intel's, and that one falls
+        // back to FSR when its libraries are missing or it fails to start (the presenter's fallback).
+        if (s->ffx_ok) s->backend = &FfxRuntime::Get();
+        if (c.fg_backend == FgBackendChoice::XeFg) {
+            s->xefg_requested = true;
+            XeFgOptions xo;
+            xo.depthInverted = c.xefg_depth_inverted;
+            xo.mvJittered = c.xefg_mv_jittered;
+            // The chain is created for up to 4X (3 generated frames): the panel's 2X/3X/4X buttons switch within
+            // it without a new chain, and the library lowers this to what it allows.
+            xo.maxGenerated = 3;
+            std::vector<std::wstring> xdirs;
+            if (!c.xefg_dir.empty()) xdirs.push_back(ToWide(c.xefg_dir));
+            xdirs.push_back(s->game_dir + L"\\OptiScaler");
+            xdirs.push_back(s->data_dir + L"\\xess");
+            xdirs.push_back(s->game_dir);
+            s->xefg_ok = XeFgRuntime::Get().Init(xdirs, xo, &s->xefg_error);
+            if (s->xefg_ok) {
+                s->backend = &XeFgRuntime::Get();
+                LOGI("XeFG: fg_backend=xefg: Intel XeSS frame generation is the backend (experimental); AMD FSR "
+                     "stays the fallback");
+            } else {
+                s->backend_note = "Intel XeFG is not available (" + s->xefg_error + ")" +
+                                  (s->ffx_ok ? ": using AMD FSR" : "");
+                LOGW("XeFG: %s", s->backend_note.c_str());
+            }
+        }
+        LOGI("frame generation backend: %s", s->backend ? s->backend->DisplayName() : "none");
     } else {
-        s->streamline_error = plan.vr ? "not loaded: VR" : "not loaded: the bridge is disabled";
-        LOGI("Streamline: %s", s->streamline_error.c_str());
+        s->ffx_error = plan.vr ? "not loaded: VR" : "not loaded: the bridge is disabled";
+        LOGI("FidelityFX: %s", s->ffx_error.c_str());
     }
 
-    s->possible = plan.start && s->streamline_ok;
+    s->possible = plan.start && s->backend != nullptr;
     if (!plan.start) {
         s->reason = plan.reason;
-    } else if (!s->streamline_ok) {
-        s->reason = "Streamline: " + s->streamline_error;
+    } else if (!s->backend) {
+        s->reason = s->xefg_requested && !s->xefg_ok ? "Intel XeFG: " + s->xefg_error + "; FidelityFX: " + s->ffx_error
+                                                     : "FidelityFX: " + s->ffx_error;
     }
     if (s->possible) {
         LOGI("bridge: possible; compatibility is checked per swap chain");
@@ -565,7 +425,7 @@ const char* BridgeModeName(BridgeMode mode) { return mode == BridgeMode::Standal
 BridgeStart PlanBridgeStart(bool enabled, const CompatInputs& compat) {
     BridgeStart b;
     if (!enabled) {
-        b.reason = "disabled in ac-dlssg.ini";
+        b.reason = "disabled in ac-fsrfg.ini";
         return b;
     }
     b.reason = VrRefusal(compat.camera_mode);
@@ -575,8 +435,8 @@ BridgeStart PlanBridgeStart(bool enabled, const CompatInputs& compat) {
 }
 
 std::string BannerLine() {
-    return std::string("ac-dlssg ") + ACDB_VERSION +
-           " (DLSS Frame Generation 2X/3X/4X and Reflex through NVIDIA Streamline for Assetto Corsa with CSP)";
+    return std::string("ac-fsrfg ") + ACDB_VERSION +
+           " (AMD FSR Frame Generation for Assetto Corsa with CSP, DX11 to DX12 bridge)";
 }
 
 std::string GameFolderDxgiLine(bool loaded, bool isThisBridge, const std::string& path, const std::string& version) {

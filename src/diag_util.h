@@ -67,6 +67,13 @@ std::vector<LoadedModule> LoadedModules();
 // same object unless the device was released and its address reused. At
 // most 16 are kept; later ones are dropped.
 void NotePassThroughDevice(IUnknown* device, HWND hwnd, int call);
+
+// Crash hunting: logs the first `slots` entries of an object's vtable that another module has taken over, once
+// each per process: the entry points into a module other than the one that holds the vtable, or the function
+// starts with a jump out of its module (an inline detour). `label` names the object in the log. With restore=true
+// a plain `E9 rel32` detour is undone by writing the function's first five original bytes back (read from the
+// module's file; only when the bytes after them match too). Returns how many detours it restored.
+int LogVtableDetours(const char* label, IUnknown* object, int slots, bool restore);
 // The call number of the first noted pass-through whose device has the COM
 // identity of device, directly or as the object a ReShade proxy wraps; 0
 // when none. *hwnd gets its window.

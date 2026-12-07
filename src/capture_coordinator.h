@@ -28,7 +28,7 @@
 //    earlier capture (review finding F5); Reset is OR-ed over the frame's
 //    evaluates;
 //  - subrect 0 falls back to the feature's create Width/Height, else the
-//    depth texture's size; an MV scale of 0 is flagged (DLSS-G off).
+//    depth texture's size; an MV scale of 0 is flagged (FSR FG off).
 // OnCreateFeature records the create parameters per feature, forces every
 // slot to be recreated at its next turn (after progress passed its last tag)
 // and forces the current frame off.
@@ -63,7 +63,7 @@ class CaptureSlots;
 class FencePair;
 class TripleDiagLog;
 
-// A CameraChannel::ReadResult in words, for the frame's DLSS-G-off reason.
+// A CameraChannel::ReadResult in words, for the frame's FSR FG-off reason.
 const char* CameraReadResultText(CameraChannel::ReadResult r);
 
 struct FrameCapture {
@@ -84,7 +84,7 @@ struct FrameCapture {
     CameraChannel::ReadResult cameraResult = CameraChannel::ReadResult::NoSection;
     bool cameraFresh = false;
     CameraLayout camera{};
-    // The captured textures, for DLSS-G's size and format hints.
+    // The captured textures, for FSR FG's size and format hints.
     uint32_t mvecWidth = 0, mvecHeight = 0;
     DXGI_FORMAT mvecFormat = DXGI_FORMAT_UNKNOWN;  // the slot's typed format
     // NGX OutWidth/OutHeight of the evaluated feature (0 when its create was

@@ -1,4 +1,4 @@
-// FrameConstants (spec 6.7).
+// FrameParams: the camera and motion-vector inputs of AMD frame generation (spec 6.7).
 //
 // Which way CSP's camera side points. The Lua SDK does not say (ac_apps/
 // lib.lua: "cameraLook: Points forward", cameraUp and cameraSide without a
@@ -40,6 +40,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <string>
 #include <utility>
 
 namespace acdb {
@@ -61,26 +62,6 @@ Vec operator*(Vec a, double s) { return {a.x * s, a.y * s, a.z * s}; }
 double Dot(Vec a, Vec b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 double Length(Vec a) { return std::sqrt(Dot(a, a)); }
 Vec FromArray(const float (&v)[3]) { return {v[0], v[1], v[2]}; }
-sl::float3 ToSl(Vec v) { return sl::float3(static_cast<float>(v.x), static_cast<float>(v.y), static_cast<float>(v.z)); }
-
-struct Mat {
-    double m[4][4] = {};
-};
-Mat Mul(const Mat& a, const Mat& b) {
-    Mat r;
-    for (int i = 0; i < 4; ++i)
-        for (int j = 0; j < 4; ++j)
-            for (int k = 0; k < 4; ++k) r.m[i][j] += a.m[i][k] * b.m[k][j];
-    return r;
-}
-sl::float4x4 ToSl(const Mat& a) {
-    sl::float4x4 r;
-    for (uint32_t i = 0; i < 4; ++i) {
-        r.setRow(i, sl::float4(static_cast<float>(a.m[i][0]), static_cast<float>(a.m[i][1]),
-                               static_cast<float>(a.m[i][2]), static_cast<float>(a.m[i][3])));
-    }
-    return r;
-}
 
 // One validated snapshot: position, the orthonormal view axes in world space
 // (right = the screen's right), and the projection parameters.
@@ -150,85 +131,32 @@ bool MakeCamera(const CameraLayout& s, const char* who, bool mirror, Camera* out
     return true;
 }
 
-// Standard non-reversed D3D perspective for row vectors: depth 0 at n, 1 at f.
-Mat Perspective(const Camera& c) {
-    const double ys = 1.0 / std::tan(c.fovY / 2), xs = ys / c.aspect, a = c.f / (c.f - c.n);
-    Mat r;
-    r.m[0][0] = xs;
-    r.m[1][1] = ys;
-    r.m[2][2] = a;
-    r.m[2][3] = 1;
-    r.m[3][2] = -c.n * a;
-    return r;
+
+void CopyVec(const Vec& v, float (&out)[3]) {
+    out[0] = static_cast<float>(v.x);
+    out[1] = static_cast<float>(v.y);
+    out[2] = static_cast<float>(v.z);
 }
 
-// Its exact inverse.
-Mat PerspectiveInverse(const Camera& c) {
-    const double ys = 1.0 / std::tan(c.fovY / 2), xs = ys / c.aspect;
-    Mat r;
-    r.m[0][0] = 1 / xs;
-    r.m[1][1] = 1 / ys;
-    r.m[2][3] = -(c.f - c.n) / (c.n * c.f);
-    r.m[3][2] = 1;
-    r.m[3][3] = 1 / c.n;
-    return r;
-}
+bool Usable(float v) { return std::isfinite(v); }
 
-// View space of `from` to view space of `to`, camera-centred like Streamline's
-// calcCameraToPrevCamera: only the difference of the positions enters, in
-// double, so large world coordinates cost no precision.
-Mat ViewToView(const Camera& from, const Camera& to) {
-    const Vec fromAxes[3] = {from.right, from.up, from.fwd};
-    const Vec toAxes[3] = {to.right, to.up, to.fwd};
-    const Vec offset = from.pos - to.pos;
-    Mat r;
-    for (int j = 0; j < 3; ++j) {
-        for (int i = 0; i < 3; ++i) r.m[i][j] = Dot(fromAxes[i], toAxes[j]);
-        r.m[3][j] = Dot(offset, toAxes[j]);
-    }
-    r.m[3][3] = 1;
-    return r;
-}
-
-sl::Boolean Bool(bool v) { return v ? sl::Boolean::eTrue : sl::Boolean::eFalse; }
-
-// A float Streamline can use: finite, and not sl::INVALID_FLOAT (FLT_MAX),
-// which it reads as "not provided".
-bool Usable(float v) { return std::isfinite(v) && v != sl::INVALID_FLOAT; }
-
-// Finite but extreme input (a subnormal near plane or FOV, an extreme aspect,
-// FLT_MAX anywhere) passes the input checks and still overflows a float in
-// the result. Names the first field that is not usable.
-const char* FirstUnusableField(const sl::Constants& c) {
+// Finite but extreme input (a subnormal near plane or FOV, an extreme aspect)
+// passes the input checks and still overflows a float in the result. Names the
+// first field that is not usable.
+const char* FirstUnusableField(const FfxFrameParams& p) {
     const struct {
         const char* name;
-        const sl::float4x4* m;
-    } matrices[] = {{"cameraViewToClip", &c.cameraViewToClip},
-                    {"clipToCameraView", &c.clipToCameraView},
-                    {"clipToPrevClip", &c.clipToPrevClip},
-                    {"prevClipToClip", &c.prevClipToClip}};
-    for (const auto& [name, m] : matrices)
-        for (uint32_t i = 0; i < 4; ++i)
-            if (!Usable((*m)[i].x) || !Usable((*m)[i].y) || !Usable((*m)[i].z) || !Usable((*m)[i].w)) return name;
-    const struct {
-        const char* name;
-        const sl::float2* v;
-    } pairs[] = {{"jitterOffset", &c.jitterOffset}, {"mvecScale", &c.mvecScale}};
-    for (const auto& [name, v] : pairs)
-        if (!Usable(v->x) || !Usable(v->y)) return name;
-    const struct {
-        const char* name;
-        const sl::float3* v;
-    } vectors[] = {{"cameraPos", &c.cameraPos},
-                   {"cameraUp", &c.cameraUp},
-                   {"cameraRight", &c.cameraRight},
-                   {"cameraFwd", &c.cameraFwd}};
-    for (const auto& [name, v] : vectors)
-        if (!Usable(v->x) || !Usable(v->y) || !Usable(v->z)) return name;
-    const std::pair<const char*, float> scalars[] = {{"cameraNear", c.cameraNear},
-                                                     {"cameraFar", c.cameraFar},
-                                                     {"cameraFOV", c.cameraFOV},
-                                                     {"cameraAspectRatio", c.cameraAspectRatio}};
+        const float* v;
+        int n;
+    } vectors[] = {{"cameraPos", p.cameraPos, 3}, {"cameraUp", p.cameraUp, 3}, {"cameraRight", p.cameraRight, 3},
+                   {"cameraFwd", p.cameraFwd, 3}};
+    for (const auto& vec : vectors)
+        for (int i = 0; i < vec.n; ++i)
+            if (!Usable(vec.v[i])) return vec.name;
+    const std::pair<const char*, float> scalars[] = {{"cameraNear", p.cameraNear}, {"cameraFar", p.cameraFar},
+                                                     {"cameraFovY", p.cameraFovY}, {"jitterX", p.jitterX},
+                                                     {"jitterY", p.jitterY},       {"mvScaleX", p.mvScaleX},
+                                                     {"mvScaleY", p.mvScaleY}};
     for (const auto& [name, v] : scalars)
         if (!Usable(v)) return name;
     return nullptr;
@@ -236,17 +164,16 @@ const char* FirstUnusableField(const sl::Constants& c) {
 
 }  // namespace
 
-bool BuildFrameConstants(const ConstantsInput& in, sl::Constants* out, std::string* why) {
-    if (!out) return Fail(why, "no output constants");
+bool BuildFrameParams(const ConstantsInput& in, FfxFrameParams* out, std::string* why) {
+    if (!out) return Fail(why, "no output parameters");
     if (!in.cur) return Fail(why, "cur: no camera snapshot");
 
     const bool mirror = in.options.flipHandedness;
-    Camera cur, prev;
+    Camera cur;
     if (!MakeCamera(*in.cur, "cur", mirror, &cur, why)) return false;
     if (in.prev) {
+        Camera prev;  // validated like the current one; only its presence and validity matter to AMD's API
         if (!MakeCamera(*in.prev, "prev", mirror, &prev, why)) return false;
-    } else {
-        prev = cur;
     }
 
     const CaptureParams& cap = in.capture;
@@ -258,81 +185,58 @@ bool BuildFrameConstants(const ConstantsInput& in, sl::Constants* out, std::stri
     if (cap.renderW == 0 || cap.renderH == 0)
         return Fail(why, "capture: render size " + Num(cap.renderW) + "x" + Num(cap.renderH) + " is zero");
 
-    sl::Constants c;
-    const Mat viewToClip = Perspective(cur), clipToView = PerspectiveInverse(cur);
-    c.cameraViewToClip = ToSl(viewToClip);
-    c.clipToCameraView = ToSl(clipToView);
-    c.clipToPrevClip = ToSl(Mul(Mul(clipToView, ViewToView(cur, prev)), Perspective(prev)));
-    c.prevClipToClip = ToSl(Mul(Mul(PerspectiveInverse(prev), ViewToView(prev, cur)), viewToClip));
+    FfxFrameParams p;
+    CopyVec(cur.pos, p.cameraPos);
+    CopyVec(cur.up, p.cameraUp);
+    CopyVec(in.options.negateSide ? cur.right * -1.0 : cur.right, p.cameraRight);
+    CopyVec(cur.fwd, p.cameraFwd);
+    p.cameraNear = in.cur->clipNear;
+    p.cameraFar = in.cur->clipFar;
+    p.cameraFovY = static_cast<float>(cur.fovY);
+    // NGX's jitter and MV scale follow DLSS. AMD's reference sample hands the
+    // jitter to frame generation negated; jitterSign is that choice (-1), and
+    // the motion vectors keep NGX's scale (pixelMV = mv * scale, as in DLSS).
+    p.jitterX = cap.jitterX * in.options.jitterSign;
+    p.jitterY = cap.jitterY * in.options.jitterSign;
+    const float mvSign = in.options.flipMotionVectors ? -1.0f : 1.0f;
+    p.mvScaleX = cap.mvScaleX * mvSign;
+    p.mvScaleY = cap.mvScaleY * mvSign;
+    p.renderW = cap.renderW;
+    p.renderH = cap.renderH;
+    p.reset = cap.ngxReset || (in.cur->flags & kCamJumped) != 0 || !in.prevFrameHadInputs || !in.prev;
+    p.depthInverted = (cap.createFlags & dlss_create_flags::kDepthInverted) != 0;
+    p.mvJittered = (cap.createFlags & dlss_create_flags::kMVJittered) != 0;
+    p.mvDisplayRes = (cap.createFlags & dlss_create_flags::kMVLowRes) == 0;
 
-    c.jitterOffset = sl::float2(cap.jitterX, cap.jitterY);
-    c.mvecScale = sl::float2(static_cast<float>(static_cast<double>(cap.mvScaleX) / cap.renderW),
-                             static_cast<float>(static_cast<double>(cap.mvScaleY) / cap.renderH));
-    c.cameraPinholeOffset = sl::float2(0.0f, 0.0f);
-    c.cameraPos = ToSl(cur.pos);
-    c.cameraUp = ToSl(cur.up);
-    c.cameraRight = ToSl(in.options.negateSide ? cur.right * -1.0 : cur.right);
-    c.cameraFwd = ToSl(cur.fwd);
-    c.cameraNear = in.cur->clipNear;
-    c.cameraFar = in.cur->clipFar;
-    c.cameraFOV = static_cast<float>(cur.fovY);
-    c.cameraAspectRatio = static_cast<float>(cur.aspect);
-
-    c.depthInverted = Bool((cap.createFlags & dlss_create_flags::kDepthInverted) != 0);
-    c.cameraMotionIncluded = sl::Boolean::eTrue;
-    c.motionVectors3D = sl::Boolean::eFalse;
-    c.reset = Bool(cap.ngxReset || (in.cur->flags & kCamJumped) != 0 || !in.prevFrameHadInputs || !in.prev);
-    c.orthographicProjection = sl::Boolean::eFalse;
-    c.motionVectorsDilated = sl::Boolean::eFalse;
-    c.motionVectorsJittered = Bool((cap.createFlags & dlss_create_flags::kMVJittered) != 0);
-
-    if (const char* field = FirstUnusableField(c))
-        return Fail(why, std::string("result: ") + field + " overflows a float or equals sl::INVALID_FLOAT");
-    *out = c;
+    if (const char* field = FirstUnusableField(p))
+        return Fail(why, std::string("result: ") + field + " overflows a float");
+    *out = p;
     return true;
 }
 
-std::string FormatConstantsForLog(const sl::Constants& c) {
+std::string FormatParamsForLog(const FfxFrameParams& p) {
     std::string s;
-    char buf[160];
+    char buf[192];
     // + 0.0 prints -0 as 0.
-    const auto vec3 = [&](const char* name, const sl::float3& v) {
-        std::snprintf(buf, sizeof(buf), "%s=(%g, %g, %g) ", name, v.x + 0.0, v.y + 0.0, v.z + 0.0);
+    const auto vec3 = [&](const char* name, const float (&v)[3]) {
+        std::snprintf(buf, sizeof(buf), "%s=(%g, %g, %g) ", name, v[0] + 0.0, v[1] + 0.0, v[2] + 0.0);
         s += buf;
     };
-    const auto mat = [&](const char* name, const sl::float4x4& m) {
-        s += name;
-        s += "=[";
-        for (uint32_t i = 0; i < 4; ++i) {
-            std::snprintf(buf, sizeof(buf), "%s[%.6g %.6g %.6g %.6g]", i ? " " : "", m[i].x + 0.0, m[i].y + 0.0,
-                          m[i].z + 0.0, m[i].w + 0.0);
-            s += buf;
-        }
-        s += "] ";
-    };
-    vec3("pos", c.cameraPos);
-    vec3("right", c.cameraRight);
-    vec3("up", c.cameraUp);
-    vec3("fwd", c.cameraFwd);
-    const Vec r = {c.cameraRight.x, c.cameraRight.y, c.cameraRight.z};
-    const Vec u = {c.cameraUp.x, c.cameraUp.y, c.cameraUp.z};
-    const Vec f = {c.cameraFwd.x, c.cameraFwd.y, c.cameraFwd.z};
+    vec3("pos", p.cameraPos);
+    vec3("right", p.cameraRight);
+    vec3("up", p.cameraUp);
+    vec3("fwd", p.cameraFwd);
+    const Vec r = FromArray(p.cameraRight), u = FromArray(p.cameraUp), f = FromArray(p.cameraFwd);
     const Vec uxf = {u.y * f.z - u.z * f.y, u.z * f.x - u.x * f.z, u.x * f.y - u.y * f.x};
-    std::snprintf(buf, sizeof(buf), "det=%.3f near=%g far=%g fovY=%.3fdeg aspect=%.4f ", Dot(r, uxf) + 0.0,
-                  c.cameraNear, c.cameraFar, c.cameraFOV * 180.0 / kPi, c.cameraAspectRatio);
+    std::snprintf(buf, sizeof(buf), "det=%.3f near=%g far=%g fovY=%.3fdeg ", Dot(r, uxf) + 0.0, p.cameraNear,
+                  p.cameraFar, p.cameraFovY * 180.0 / kPi);
     s += buf;
     std::snprintf(buf, sizeof(buf),
-                  "jitter=(%g, %g) mvecScale=(%g, %g) depthInverted=%d mvJittered=%d cameraMotionIncluded=%d "
-                  "reset=%d ",
-                  c.jitterOffset.x + 0.0, c.jitterOffset.y + 0.0, c.mvecScale.x + 0.0, c.mvecScale.y + 0.0,
-                  static_cast<int>(c.depthInverted), static_cast<int>(c.motionVectorsJittered),
-                  static_cast<int>(c.cameraMotionIncluded), static_cast<int>(c.reset));
+                  "render=%ux%u jitter=(%g, %g) mvScale=(%g, %g) depthInverted=%d mvJittered=%d mvDisplayRes=%d reset=%d",
+                  p.renderW, p.renderH, p.jitterX + 0.0, p.jitterY + 0.0, p.mvScaleX + 0.0, p.mvScaleY + 0.0,
+                  static_cast<int>(p.depthInverted), static_cast<int>(p.mvJittered), static_cast<int>(p.mvDisplayRes),
+                  static_cast<int>(p.reset));
     s += buf;
-    mat("viewToClip", c.cameraViewToClip);
-    mat("clipToView", c.clipToCameraView);
-    mat("clipToPrevClip", c.clipToPrevClip);
-    mat("prevClipToClip", c.prevClipToClip);
-    s.pop_back();  // the trailing space
     return s;
 }
 

@@ -273,4 +273,136 @@ int PassThroughDeviceCount() {
     }
 }
 
+namespace {
+
+// 8 bytes at a module's RVA, as they are in its file on disk.
+bool ReadModuleBytesAtRva(const std::wstring& path, uint32_t rva, unsigned char out[8]) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER fsize{};
+    bool ok = false;
+    auto readAt = [&](unsigned long long off, void* dst, size_t len) {
+        if (!GetFileSizeEx(h, &fsize) || off > static_cast<unsigned long long>(fsize.QuadPart) ||
+            len > static_cast<unsigned long long>(fsize.QuadPart) - off)
+            return false;
+        LARGE_INTEGER pos;
+        pos.QuadPart = static_cast<LONGLONG>(off);
+        DWORD got = 0;
+        return SetFilePointerEx(h, pos, nullptr, FILE_BEGIN) && ReadFile(h, dst, static_cast<DWORD>(len), &got, nullptr) &&
+               got == len;
+    };
+    IMAGE_DOS_HEADER dos{};
+    IMAGE_NT_HEADERS64 nt{};
+    if (readAt(0, &dos, sizeof(dos)) && dos.e_magic == IMAGE_DOS_SIGNATURE && dos.e_lfanew > 0 &&
+        readAt(static_cast<unsigned long long>(dos.e_lfanew), &nt, sizeof(nt)) && nt.Signature == IMAGE_NT_SIGNATURE &&
+        nt.OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC && nt.FileHeader.NumberOfSections > 0 &&
+        nt.FileHeader.NumberOfSections <= 96) {
+        const unsigned nsec = nt.FileHeader.NumberOfSections;
+        std::vector<IMAGE_SECTION_HEADER> sec(nsec);
+        const unsigned long long secOff = static_cast<unsigned long long>(dos.e_lfanew) +
+                                          offsetof(IMAGE_NT_HEADERS64, OptionalHeader) + nt.FileHeader.SizeOfOptionalHeader;
+        if (readAt(secOff, sec.data(), nsec * sizeof(IMAGE_SECTION_HEADER))) {
+            for (unsigned i = 0; i < nsec && !ok; ++i) {
+                const DWORD va = sec[i].VirtualAddress;
+                const DWORD span = sec[i].Misc.VirtualSize > sec[i].SizeOfRawData ? sec[i].Misc.VirtualSize
+                                                                                    : sec[i].SizeOfRawData;
+                if (rva >= va && rva + 8 <= va + span && rva - va + 8 <= sec[i].SizeOfRawData)
+                    ok = readAt(static_cast<unsigned long long>(rva - va) + sec[i].PointerToRawData, out, 8);
+            }
+        }
+    }
+    CloseHandle(h);
+    return ok;
+}
+
+}  // namespace
+
+int LogVtableDetours(const char* label, IUnknown* object, int slots, bool restore) {
+    int restored = 0;
+    try {
+        if (!object || slots <= 0) return 0;
+        void** vtable = *reinterpret_cast<void***>(object);
+        if (!vtable) return 0;
+        auto moduleOf = [](const void* a) {
+            HMODULE m = nullptr;
+            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               static_cast<LPCWSTR>(a), &m);
+            return m;
+        };
+        const HMODULE owner = moduleOf(vtable);
+        static std::mutex mu;
+        static std::vector<uintptr_t> seen;  // function addresses already reported
+        for (int i = 0; i < slots; ++i) {
+            const unsigned char* fn = static_cast<const unsigned char*>(vtable[i]);
+            if (!fn) continue;
+            const HMODULE fm = moduleOf(fn);
+            const void* target = nullptr;
+            bool inlineJmp = false;
+            if (fm == owner && !IsBadReadPtr(fn, 16)) {
+                if (fn[0] == 0xE9) {
+                    int32_t rel;
+                    std::memcpy(&rel, fn + 1, 4);
+                    target = fn + 5 + rel;
+                    inlineJmp = true;
+                } else if (fn[0] == 0xFF && fn[1] == 0x25) {
+                    int32_t rel;
+                    std::memcpy(&rel, fn + 2, 4);
+                    const void* const* slot = reinterpret_cast<const void* const*>(fn + 6 + rel);
+                    if (!IsBadReadPtr(slot, 8)) target = *slot;
+                } else if (fn[0] == 0x48 && fn[1] == 0xB8 && fn[10] == 0xFF && fn[11] == 0xE0) {
+                    std::memcpy(&target, fn + 2, 8);
+                }
+                if (target && moduleOf(target) == owner) target = nullptr;  // a jump inside the module is normal
+            }
+            if (fm != owner) target = fn;  // the vtable entry itself points elsewhere
+            if (!target) continue;
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                if (std::find(seen.begin(), seen.end(), reinterpret_cast<uintptr_t>(fn)) != seen.end() && !restore) continue;
+                if (seen.size() < 256) seen.push_back(reinterpret_cast<uintptr_t>(fn));
+            }
+            const bool plain = inlineJmp && fm == owner;
+            std::string note;
+            if (restore && plain) {
+                wchar_t wp[1024] = {};
+                unsigned char disk[8] = {};
+                const DWORD n = GetModuleFileNameW(owner, wp, static_cast<DWORD>(std::size(wp)));
+                const uint32_t rva = static_cast<uint32_t>(fn - reinterpret_cast<const unsigned char*>(owner));
+                if (n > 0 && n < std::size(wp) && ReadModuleBytesAtRva(wp, rva, disk) && disk[0] != 0xE9 &&
+                    std::memcmp(fn + 5, disk + 5, 3) == 0) {
+                    DWORD old = 0;
+                    if (VirtualProtect(const_cast<unsigned char*>(fn), 16, PAGE_EXECUTE_READWRITE, &old)) {
+                        LONG64 expect = 0, want = 0;
+                        std::memcpy(&expect, fn, 8);
+                        std::memcpy(&want, disk, 5);
+                        std::memcpy(reinterpret_cast<unsigned char*>(&want) + 5, fn + 5, 3);
+                        const LONG64 prev = InterlockedCompareExchange64(
+                            reinterpret_cast<volatile LONG64*>(const_cast<unsigned char*>(fn)), want, expect);
+                        DWORD ignored = 0;
+                        VirtualProtect(const_cast<unsigned char*>(fn), 16, old, &ignored);
+                        FlushInstructionCache(GetCurrentProcess(), fn, 16);
+                        if (prev == expect) {
+                            note = " -> the original code is back";
+                            ++restored;
+                        } else {
+                            note = " -> changed while restoring, left as it is";
+                        }
+                    } else {
+                        note = " -> VirtualProtect failed";
+                    }
+                } else {
+                    note = " -> not restored (original bytes unavailable or different)";
+                }
+            }
+            const std::string where = ModuleAddressText(fn);
+            const std::string to = plain ? ModuleAddressText(target) : std::string();
+            LOGI("detour: %s slot %d: %s %s %s %s%s", label, i, plain ? "function" : "vtable entry", where.c_str(),
+                 plain ? "jumps to" : "points here, not into the object's module", to.c_str(), note.c_str());
+        }
+    } catch (...) {
+    }
+    return restored;
+}
+
 }  // namespace acdb

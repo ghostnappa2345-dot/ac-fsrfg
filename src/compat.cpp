@@ -39,11 +39,11 @@ std::string ToUtf8(const std::wstring& w) {
 }
 
 // The DLSS 5 add-ons hook CSP's DLSS call; CSP's own Neural Rendering runs
-// together with ac-dlssg, so the reason offers it instead.
+// together with ac-fsrfg, so the reason offers it instead.
 std::string Dlss5AddOnRefusal(const std::string& addOn) {
     return addOn +
-           " cannot run together with ac-dlssg yet. Use CSP's built-in Neural Rendering instead, which works with "
-           "ac-dlssg, or remove the add-on for frame generation.";
+           " cannot run together with ac-fsrfg yet. Use CSP's built-in Neural Rendering instead, which works with "
+           "ac-fsrfg, or remove the add-on for frame generation.";
 }
 
 CompatResult Refuse(std::string reason) {
@@ -53,51 +53,14 @@ CompatResult Refuse(std::string reason) {
     return r;
 }
 
-// A profile name for a reason: at most 20 bytes, cut at a whole UTF-8
-// character and marked with "...".
-std::string ShortProfileName(const std::string& name) {
-    constexpr size_t kMax = 20;
-    if (name.size() <= kMax) return name;
-    size_t n = kMax - 3;
-    while (n > 0 && (static_cast<unsigned char>(name[n]) & 0xC0) == 0x80) --n;
-    return name.substr(0, n) + "...";
-}
-
 }  // namespace
-
-SmoothMotionFix SmoothMotionFixOf(const CompatInputs& in) {
-    if (in.sm_profile.empty()) return SmoothMotionFix::InstallBat;
-    if (in.sm_dx11_excluded) return SmoothMotionFix::GlobalProfile;
-    if (in.sm_profile_foreign) return SmoothMotionFix::ForeignProfile;
-    return SmoothMotionFix::InstallBat;
-}
-
-std::string SmoothMotionRefusal(const CompatInputs& in) {
-    switch (SmoothMotionFixOf(in)) {
-        case SmoothMotionFix::GlobalProfile:
-            return "NVIDIA Smooth Motion is still on for AC, though the profile \"" + ShortProfileName(in.sm_profile) +
-                   "\" keeps DX11 out; DLSS-G cannot run with it. In NVIDIA Profile Inspector set Smooth Motion - "
-                   "Enabled APIs to 5 in the global profile (\"Base Profile\") too, then restart AC.";
-        case SmoothMotionFix::ForeignProfile:
-            return "NVIDIA Smooth Motion is on for AC; DLSS-G cannot run with it. acs.exe gets another game's NVIDIA "
-                   "profile \"" +
-                   ShortProfileName(in.sm_profile) +
-                   "\", which install.bat leaves alone: in NVIDIA Profile Inspector set its Smooth Motion - Enabled "
-                   "APIs to 5, then restart AC.";
-        case SmoothMotionFix::InstallBat:
-            break;
-    }
-    return "NVIDIA Smooth Motion (the driver's own frame generation) is active for Assetto Corsa, even if the NVIDIA "
-           "App shows it off. It cannot run with DLSS-G. Run install.bat again to turn it off for AC (or see the "
-           "README), then restart the game.";
-}
 
 std::string VrRefusal(const std::optional<std::string>& cameraMode) {
     if (!cameraMode) return {};
     for (const char* vr : {"OPENVR", "OCULUS", "__EXT_OPENXR"}) {
         if (EqualsNoCase(*cameraMode, vr))
             return "VR (MODE=" + *cameraMode +
-                   "): DLSS Frame Generation works only on a monitor, not in a headset; ac-dlssg stays off in VR";
+                   "): frame generation works only on a monitor, not in a headset; ac-fsrfg stays off in VR";
     }
     return {};
 }
@@ -111,7 +74,6 @@ bool AspectMismatch(double videoW, double videoH, double swapW, double swapH) {
 }
 
 CompatResult EvaluateCompat(const CompatInputs& in, unsigned swapWidth, unsigned swapHeight) {
-    if (in.nvpresent_caller) return Refuse(SmoothMotionRefusal(in));
     if (in.old_swapchain == 1) return Refuse("OLD_SWAPCHAIN=1 is not supported");
     if (in.exclusive_fullscreen == 1) return Refuse("EXCLUSIVE_FULLSCREEN=1 is not supported");
     if (in.hdr_enabled == 1) return Refuse("HDR output is not supported");
@@ -131,7 +93,7 @@ CompatResult EvaluateCompat(const CompatInputs& in, unsigned swapWidth, unsigned
         const std::string& mode = *in.camera_mode;
         if (EqualsNoCase(mode, "TRIPLE"))
             return Refuse("camera mode " + mode +
-                          " (triple screen) is not supported yet; [experimental] triple_fg=1 in ac-dlssg.ini tries "
+                          " (triple screen) is not supported yet; [experimental] triple_fg=1 in ac-fsrfg.ini tries "
                           "frame generation on flat triple screens");
         if (mode.size() > 6 && EqualsNoCase(mode.substr(0, 6), "__EXT_"))
             return Refuse("custom rendering mode " + mode + " (360, fisheye or split screen) is not supported");
@@ -147,7 +109,6 @@ CompatResult EvaluateCompat(const CompatInputs& in, unsigned swapWidth, unsigned
                                                                       : in.dlss5_bridge_file) +
                                         ")"));
     if (in.renodx_dlss5_loaded) return Refuse(Dlss5AddOnRefusal("RenoDX DLSS5 (renodx-dlss5.addon64)"));
-    if (!in.hags_on) return Refuse("hardware-accelerated GPU scheduling is off");
     return CompatResult();
 }
 
@@ -206,10 +167,10 @@ bool ReadHagsEnabled() {
 }
 
 std::wstring DocumentsAcDir() {
-    const DWORD needed = GetEnvironmentVariableW(L"ACDLSSG_DOCS_DIR", nullptr, 0);
+    const DWORD needed = GetEnvironmentVariableW(L"ACFSRFG_DOCS_DIR", nullptr, 0);
     if (needed > 1) {
         std::wstring env(needed, L'\0');
-        const DWORD n = GetEnvironmentVariableW(L"ACDLSSG_DOCS_DIR", env.data(), needed);
+        const DWORD n = GetEnvironmentVariableW(L"ACFSRFG_DOCS_DIR", env.data(), needed);
         if (n > 0 && n < needed) {
             env.resize(n);
             return env;

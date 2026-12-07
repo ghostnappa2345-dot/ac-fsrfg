@@ -28,17 +28,15 @@ public:
     // the HRESULT and *error, and creates nothing (the caller then passes
     // through). ResizeBuffers resizes the hidden chain first: when that fails
     // (a view on buffer 0 is alive), nothing has changed.
-    // streamline: the process's initialised StreamlineRuntime in production;
-    // nullptr gives the plain D3D12 path (unit tests, which create many
-    // proxies in one process while Streamline allows one lifetime). The
-    // final Release of a Streamline-backed proxy calls
-    // StreamlineRuntime::Shutdown (spec 6.3 "Final Release"), after which
-    // FactoryHook passes every later chain through. config and env go to the
-    // presenter (M3: DLSS-G policy, NGX hook, camera, spoof and stretching).
+    // fg: the process's initialised frame generation backend (AMD FSR or Intel
+    // XeFG) in production; nullptr gives the plain D3D12 path. The final
+    // Release of a backed proxy destroys the backend's swap chain context
+    // (spec 6.3 "Final Release"). config and env go to the
+    // presenter (M3: FSR FG policy, NGX hook, camera, spoof and stretching).
     static HRESULT Create(IDXGIFactory2* factory, ID3D11Device* device11, HWND hwnd,
                           const DXGI_SWAP_CHAIN_DESC1& desc,
                           const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreenDesc,
-                          const Config& config, StreamlineRuntime* streamline, IDXGISwapChain1** out,
+                          const Config& config, FgBackend* fg, IDXGISwapChain1** out,
                           std::string* error, const PresenterEnvironment& env = PresenterEnvironment());
 
     // IUnknown

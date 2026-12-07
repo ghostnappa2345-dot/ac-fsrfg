@@ -41,7 +41,7 @@ BOOL CurrentWindowed(D3D12Presenter* presenter, BOOL fallback) {
 
 HRESULT ProxySwapChain::Create(IDXGIFactory2* factory, ID3D11Device* device11, HWND hwnd,
                                const DXGI_SWAP_CHAIN_DESC1& desc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreenDesc,
-                               const Config& config, StreamlineRuntime* streamline, IDXGISwapChain1** out,
+                               const Config& config, FgBackend* fg, IDXGISwapChain1** out,
                                std::string* error, const PresenterEnvironment& env) {
     std::string err;
     HRESULT hr = E_FAIL;
@@ -81,7 +81,7 @@ HRESULT ProxySwapChain::Create(IDXGIFactory2* factory, ID3D11Device* device11, H
                 info.device11 = device11;
                 info.hwnd = hwnd;
                 info.game_desc = d;
-                info.streamline = streamline;
+                info.fg = fg;
                 info.config = config;
                 info.env = env;
                 proxy->presenter_ = D3D12Presenter::Create(info, &err);
@@ -117,10 +117,9 @@ HRESULT ProxySwapChain::Create(IDXGIFactory2* factory, ID3D11Device* device11, H
 
 ProxySwapChain::~ProxySwapChain() {
     // Final Release (spec 6.3): the presenter leaves fullscreen, CPU-signals
-    // pending_wait and drains, calls slShutdown on the Streamline path, then
+    // pending_wait and drains, destroys the FidelityFX contexts, then
     // releases the D3D12 side; the hidden chain goes after it.
     try {
-        if (presenter_ && presenter_->UsesStreamline()) presenter_->ShutdownStreamlineOnRelease();
         presenter_.reset();
     } catch (...) {
     }

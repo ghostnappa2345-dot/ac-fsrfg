@@ -24,44 +24,40 @@ constexpr size_t kSlotCreateSwapChainForComposition = 24;
 void FactoryHookInstallOnce(IUnknown* factory);
 bool FactoryHookInstalled();
 
+// While alive (and enabled), the four patched slots of the factory vtable point to unpatched pass-through
+// twins of this mod's hooks. OptiScaler puts a Detours inline patch on the code of the hook functions it
+// finds in the vtable, so a call through the slots reaches it first; through the twins the swap chain this
+// mod creates for itself does not pass through its code (it would wrap that chain as the game's). The slots
+// get the previous pointers back when the scope ends. Logs what it did. Does nothing when the hook is not
+// installed.
+class FactoryHookIsolation {
+public:
+    explicit FactoryHookIsolation(bool enable);
+    ~FactoryHookIsolation();
+    FactoryHookIsolation(const FactoryHookIsolation&) = delete;
+    FactoryHookIsolation& operator=(const FactoryHookIsolation&) = delete;
+    int SwappedSlots() const { return swapped_; }
+
+private:
+    void** vtable_ = nullptr;
+    int swapped_ = 0;
+    size_t slots_[4] = {};
+    void* ours_[4] = {};
+    void* foreign_[4] = {};
+};
+
 struct ProxyDecisionInputs {
     bool internal_call = false;         // IsInternalCall()
     bool is_d3d11_device = false;       // pDevice QIs to ID3D11Device
     bool is_main_window = false;        // IsMainGameWindow(hWnd)
     bool bootstrap_possible = false;    // BootstrapRunOnce().possible
     bool compat_ok = false;             // EvaluateChainCompat(...).ok
-    bool streamline_shut_down = false;  // StreamlineRuntime::Get().IsShutDown()
-    bool nvidia_adapter = false;        // RenderAdapterRefusal(adapter of pDevice) is empty
+    bool runtime_shut_down = false;     // FfxRuntime::Get().IsShutDown()
+    bool adapter_ok = false;            // RenderAdapterRefusal(adapter of pDevice) is empty
 };
 // True only when !internal_call and every other condition holds.
 bool ShouldProxy(const ProxyDecisionInputs& in);
 
-// HAGS for the compatibility decision of one main-window swap chain (rule
-// 10): the state of the adapter of CSP's D3D11 device, identified by its LUID.
-struct HagsDecision {
-    bool on = false;
-    // "D3DKMT for LUID <HHHHHHHH:LLLLLLLL>", or, when D3DKMT has no answer,
-    // "registry fallback (D3DKMT for LUID <luid>: <why not>)".
-    std::string source;
-};
-// Pure: kmt's state when it is On or Off; otherwise registryOn (HwSchMode ==
-// 2, read at bootstrap).
-HagsDecision DecideHags(const LUID& luid, const AdapterHags& kmt, bool registryOn);
-
-// Pure: EvaluateCompat on the bootstrap's inputs with hags_on = hags.on. When
-// rule 10 refuses, its reason keeps the rule's text and names the source:
-// "hardware-accelerated GPU scheduling is off (<hags.source>)".
-CompatResult EvaluateChainCompat(CompatInputs inputs, const HagsDecision& hags, unsigned width, unsigned height);
-
-// Test hook, read for every main-window swap chain: ACDLSSG_DEBUG_HAGS=off
-// replaces D3DKMT's HAGS answer with off, ACDLSSG_DEBUG_HAGS=fail makes the
-// query count as failed (so the registry decides). Either logs a WARN; any
-// other value is ignored with a WARN.
-constexpr wchar_t kDebugHagsEnv[] = L"ACDLSSG_DEBUG_HAGS";
-
-// The adapter of CSP's D3D11 device (IDXGIDevice::GetAdapter). Its LUID is
-// the identity every per-adapter decision uses; never EnumAdapters(0) or the
-// outputs of a GPU, which on a hybrid laptop belong to the integrated GPU.
 struct RenderAdapter {
     bool known = false;  // IDXGIDevice::GetAdapter and GetDesc succeeded
     LUID luid{};

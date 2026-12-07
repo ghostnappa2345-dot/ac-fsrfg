@@ -1,6 +1,7 @@
 #include "capture_coordinator.h"
 
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <vector>
 
@@ -98,7 +99,7 @@ const char* CameraReadResultText(CameraChannel::ReadResult r) {
     switch (r) {
         case CameraChannel::ReadResult::Ok: return "ok";
         case CameraChannel::ReadResult::NoSection: return "no camera section";
-        case CameraChannel::ReadResult::NotWritten: return "not written (is the AcDlssg Lua app running?)";
+        case CameraChannel::ReadResult::NotWritten: return "not written (is the AcFsrfg Lua app running?)";
         case CameraChannel::ReadResult::Torn: return "torn read";
         case CameraChannel::ReadResult::WriteFailed: return "the Lua app's write failed";
     }
@@ -171,7 +172,7 @@ void CaptureCoordinator::OnCreateFeature(uint64_t featureKey, const NgxCreateInf
         for (bool& f : force_) f = true;
         create_off_ = true;
         LOGI("capture: DLSS feature created: render %ux%u, output %ux%u, create flags 0x%X; capture slots are "
-             "recreated and DLSS-G is off for this frame",
+             "recreated and FSR FG is off for this frame",
              info.width, info.height, info.outWidth, info.outHeight, info.createFlags);
     } catch (...) {
     }
@@ -291,11 +292,11 @@ void CaptureCoordinator::Capture(const NgxEvaluateInputs& in) {
     // Phase-1 mismatch list: null resources are no capture, before Matches,
     // so that one bad evaluate neither destroys a slot nor costs a GPU wait.
     if (!in.depth) {
-        refuse("no capture: NGX reported no depth");
+        refuse("no capture: the DLSS call carried no depth buffer (CSP/OptiScaler passed no inputs; see 'ngx probe' in bridge.log)");
         return;
     }
     if (!in.mvec) {
-        refuse("no capture: NGX reported no motion vectors");
+        refuse("no capture: the DLSS call carried no motion vectors (CSP/OptiScaler passed no inputs; see 'ngx probe' in bridge.log)");
         return;
     }
 
@@ -337,13 +338,27 @@ void CaptureCoordinator::Capture(const NgxEvaluateInputs& in) {
     frame_.params = CaptureParams();
     frame_.params.jitterX = in.jitterX;
     frame_.params.jitterY = in.jitterY;
-    frame_.params.mvScaleX = in.mvScaleX;
-    frame_.params.mvScaleY = in.mvScaleY;
+    // CSP sets MV.Scale to -(render size) (its motion vectors are normalised).
+    // When the NGX layer in between (OptiScaler) does not hand the key back, that
+    // is the value to use; the log says so once.
+    float mvScaleX = in.mvScaleX;
+    float mvScaleY = in.mvScaleY;
+    if (!std::isfinite(mvScaleX) || mvScaleX == 0.0f || !std::isfinite(mvScaleY) || mvScaleY == 0.0f) {
+        mvScaleX = -static_cast<float>(w);
+        mvScaleY = -static_cast<float>(h);
+        static std::atomic<bool> saidMv{false};
+        if (!saidMv.exchange(true))
+            LOGW("capture: NGX reported no MV.Scale (%g, %g); using -(render size) = (%g, %g), as CSP sets it",
+                 static_cast<double>(in.mvScaleX), static_cast<double>(in.mvScaleY), static_cast<double>(mvScaleX),
+                 static_cast<double>(mvScaleY));
+    }
+    frame_.params.mvScaleX = mvScaleX;
+    frame_.params.mvScaleY = mvScaleY;
     frame_.params.createFlags = in.createFlags;
     frame_.params.ngxReset = reset;
     frame_.params.renderW = w;
     frame_.params.renderH = h;
-    frame_.mvScaleMissing = in.mvScaleX == 0.0f || in.mvScaleY == 0.0f;
+    frame_.mvScaleMissing = false;
     frame_.outWidth = outWidth;
     frame_.outHeight = outHeight;
     std::string err;

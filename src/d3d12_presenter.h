@@ -24,7 +24,7 @@ namespace acdb {
 // {7F2C9A11-3B4E-4D6A-812F-5E9CD37A1B42}
 extern const GUID IID_ReShadeUnwrappedObject;
 
-class StreamlineRuntime;
+class FgBackend;
 class CameraChannel;
 class NgxEvaluateSink;
 class PanelStatusChannel;
@@ -36,12 +36,9 @@ struct PresenterEnvironment {
     // Install NgxHook once per process (first presenter) and attach this
     // presenter's capture coordinator with NgxHook::SetSink.
     bool install_ngx_hook = false;
-    bool spoof_loaded = false;      // dlssg_for_sm86's version.dll from the game folder
-    uint32_t spoof_panel = 0;       // the panel's spoofLoaded (SpoofPanelCode); 0 in the unit tests
-    bool mfg_loaded = false;        // MFG-Unlocker is in the process (BootstrapState::mfg_loaded)
     bool allow_stretching = false;  // dxgi_tweaks.ini ALLOW_STRETCHING=1 (runtime aspect test)
     // The triple-screen diagnostics run (TripleDiagActive, triple_diag.h):
-    // DLSS-G stays off, and CSP's DLSS evaluates are logged.
+    // FSR FG stays off, and CSP's DLSS evaluates are logged.
     bool triple_diag = false;
     // Experimental triple-screen frame generation runs (TripleFgActive): the
     // gate lets triple-screen mode through, and the panel shows a note.
@@ -49,7 +46,7 @@ struct PresenterEnvironment {
     const CameraChannel* camera = nullptr;  // nullptr: CameraChannel::Get()
     // Spec 6.9, the in-game panel: the status section the presenter publishes
     // into and the control section it reads the Lua app's requests from, and
-    // ac-dlssg.ini for "Save as default". nullptr (the default, and the unit
+    // ac-fsrfg.ini for "Save as default". nullptr (the default, and the unit
     // tests') publishes nothing and reads no request.
     PanelStatusChannel* status = nullptr;
     const PanelControlChannel* control = nullptr;
@@ -60,148 +57,59 @@ struct PresenterCreateInfo {
     ID3D11Device* device11 = nullptr;   // CSP's native device
     HWND hwnd = nullptr;                // the game window
     DXGI_SWAP_CHAIN_DESC1 game_desc{};  // CSP's requested desc
-    // M2: the initialised runtime selects the Streamline path; nullptr keeps
-    // the plain M1 path (unit tests only; production never proxies without
-    // Streamline).
-    StreamlineRuntime* streamline = nullptr;
-    Config config;              // M3: start_with_fg, hotkey, camera switches, DLSS-G policy
+    // The initialised frame generation backend (AMD FSR or Intel XeFG) creates
+    // the D3D12 chain; nullptr keeps the plain D3D12 chain (production never
+    // proxies without one).
+    FgBackend* fg = nullptr;
+    Config config;              // M3: start_with_fg, hotkey, camera switches, FSR FG policy
     PresenterEnvironment env;   // M3
 };
 
-// Streamline path (spec 6.4, M2), differences from the plain path:
-//  - creation: native D3D12CreateDevice as before, then SetDevice(native)
-//    (slSetD3DDevice + feature functions), DlssgSupported(LUID) logged,
-//    Upgrade(&device) and the direct queue created from the upgraded device;
-//    factory from adapter->GetParent then Upgrade(&factory);
-//    CreateSwapChainForHwnd on the upgraded factory returns the Streamline
-//    proxy chain, checked with IsProxied (not proxied = creation failure);
-//    never slUpgradeInterface on the chain. The chain never gets the
-//    frame-latency waitable flag (Reflex paces instead). EnableReflexLowLatency
-//    and LogLoadedModules run once; ReflexLowLatencyAvailable is logged.
-//    Shared resources, fences, allocators and command lists use the native
-//    device; command lists execute on the upgraded queue.
-//  - frames: PclSequencer + frame tokens (spec 7): creation performs the first
-//    frame start (NewFrameToken(1), ReflexSleep, SimulationStart). In
-//    PresentFrame, BeforePresent's markers are emitted before the D3D12
-//    Present and AfterPresent's after it; then the next frame starts
-//    (NewFrameToken(n+1), ReflexSleep, SimulationStart). Every chain call
-//    (GetCurrentBackBufferIndex each frame, GetBuffer, Present,
-//    ResizeBuffers, SetFullscreenState) goes through the proxy chain.
-//  - shutdown: the destructor drains, CPU-signals pending_wait, and when the
-//    owner asked for it (ShutdownStreamlineOnRelease) calls
-//    StreamlineRuntime::Shutdown before releasing any D3D12/DXGI object.
+// AMD frame generation path (the FidelityFX runtime), differences from the
+// plain path:
+//  - creation: native D3D12CreateDevice, the direct queue on it, the DXGI
+//    factory of the adapter; then FgBackend::CreateSwapChain creates the
+//    D3D12 chain (R8G8B8A8_UNORM, flip-model) through AMD's swap chain
+//    replacement, always with the frame-latency waitable flag (AMD's advice).
+//    Shared resources, fences, allocators and command lists use the same
+//    device and queue. The frame generation context is created with the first
+//    frame that has inputs (its creation flags come from CSP's DLSS feature)
+//    and again when the display size or those flags change.
+//  - frames: per Present, the gate decides (DecideFg, see below); with frame
+//    generation on, Prepare records depth, motion vectors and the camera on
+//    the frame's command list, Configure(enabled, frameID) sets the state for
+//    the Present, and the Present generates the frame. With it off, Configure
+//    (disabled) keeps the frame ids rising and the chain presents the game's
+//    frames only. The runtime's lock covers Prepare, Configure and Present.
+//  - shutdown and swap chain changes: Configure(disabled) (it waits for the
+//    generated frames in flight), destroy the frame generation context; for
+//    the final release also destroy the swap chain context, then release the
+//    chain. There is no frame token, Reflex or latency marker: the chain's
+//    waitable object paces the CPU.
 //
-// M3 (DLSS-G), Streamline path:
-//  - creation: when DlssgSupported (slIsFeatureSupported and the DLSS-G
-//    functions) is false and config.proxy_without_fg is 0, creation fails
-//    with DlssgUnsupportedMessage (after SetDevice, so Streamline is shut down
-//    before the device is released, and the chain passes through). Both
-//    paths create CaptureSlots on the native device pair and a
-//    CaptureCoordinator; with env.install_ngx_hook the first presenter of the
-//    process installs NgxHook, and every presenter attaches its coordinator
-//    (SetSink) as the last step of creation and detaches it first thing in
-//    the destructor. "NGX hook: installed on <n> module(s): <names>" is
-//    logged then and whenever the number of hooked modules changes.
+// Frame generation (M3):
+//  - creation: when the runtime is not loaded and config.proxy_without_fg is 0,
+//    creation fails, and the chain passes through to the game's own. Both
+//    paths create CaptureSlots on the device pair and a CaptureCoordinator;
+//    with env.install_ngx_hook the first presenter of the process installs
+//    NgxHook, and every presenter attaches its coordinator (SetSink) as the
+//    last step of creation and detaches it first thing in the destructor.
 //  - PresentFrame: NgxHook::ProcessPendingRescan first; the hotkey (Ctrl+F10
 //    by default, only while the game window is in the foreground) toggles
-//    DLSS-G; the coordinator's frame ends (EndFrame); the D3D12 queue's wait
-//    for the Present's value V also covers the capture, whose copy precedes
-//    V's signal on the immediate context (the capture signals nothing,
-//    review finding F1); the gate
-//    (DecideFg) with BuildFrameConstants (frame N-1's snapshot as prev, the
-//    subrect as the render size when the camera's aspect differs by more
-//    than 0.5%, reset when originShift changed or frame N-1 had no DLSS-G
-//    inputs) and the video memory guard decides DLSS-G for this Present;
-//    tags (the open command list, extent {0,0,subrect}) and constants are
-//    set when DLSS-G is on, or with tag_without_fg when the inputs exist;
-//    null tags when the previous frame was tagged and this one is not;
-//    SetDlssgOptions only when the mode (or, while on, the size hints)
-//    changes; PlanPresent with the mode and bIsVsyncSupportAvailable;
-//    slDLSSGGetState (no options) after every Present DLSS-G was on for:
-//    numFramesActuallyPresented - 1 frames were generated ("fg: DLSS-G
-//    active" at the first; the first three raw answers are logged); its
-//    status, or a failed call, is acted on every 60 frames, counted whatever
-//    the mode (StatusPollClock), and keeps DLSS-G off until the next resize
-//    or toggle.
-//  - Resize, SetFullscreenState, ResizeTarget: with DLSS-G on, eOff and null
-//    tags, then the last frame is presented once more with its own token and
-//    the full marker sequence (not a CSP frame); the camera latch restarts.
-//  - stalls: entering stalled mode sets eOff.
-//  - log lines and stats fields: see the M3 log contract (tests).
+//    frame generation; the coordinator's frame ends (EndFrame); the D3D12
+//    queue's wait for the Present's value V also covers the capture, whose
+//    copy precedes V's signal on the immediate context; the gate (DecideFg)
+//    with BuildFrameParams (frame N-1's snapshot as prev, the subrect as the
+//    render size when the camera's aspect differs by more than 0.5%, reset
+//    when originShift changed or frame N-1 had no frame generation inputs)
+//    and the video memory guard decide frame generation for this Present.
+//    A failed context creation, Prepare or Configure keeps it off and is
+//    retried by itself (FgFailureRetry), or at the next toggle or resize.
+//  - Resize, SetFullscreenState, ResizeTarget: frame generation off and its
+//    context destroyed; the camera latch restarts.
+//  - stalls: entering stalled mode turns frame generation off.
+//  - fg_multiplier: only 2 (one generated frame between two real ones).
 //
-// Multi frame generation (spec 6.8, 6.11), both paths for the request, the
-// Streamline path for the rest:
-//  - the request is config.fg_multiplier, then SetFgMultiplier (any thread),
-//    applied at the start of the next PresentFrame: "fg: multiplier <a>X ->
-//    <b>X requested"; the next DLSS-G frame has reset and a failure status is
-//    retried, as after a toggle; the swap chain stays.
-//  - before options carry a count for the first time, and again before the
-//    next options (or the next video memory check) after a new request,
-//    slDLSSGGetState without options gives numFramesToGenerateMax
-//    ("fg: Streamline allows up to <m>X (numFramesToGenerateMax <k>)" when
-//    first known or changed); a request above it uses the maximum
-//    (ChooseFgMultiplier), logged once per request as "fg: <n>X requested,
-//    Streamline allows up to <m>X; using <m>X".
-//  - the video memory guard checks the wanted multiplier's estimate before
-//    the first eOn and whenever the wanted multiplier changes; only the
-//    growth over the estimate of what DLSS-G already holds has to fit; when
-//    a higher multiplier does not fit but 2X does, "fg: video memory: <m>X
-//    needs <n> MiB, free <f> MiB; falling back to 2X" (INFO) and 2X.
-//    With fg_vram_headroom_mib=auto the headroom is AutoVramHeadroomMib of
-//    the budget ("+ headroom <h> MiB (auto)" in the check line), and a 2X
-//    shortfall within VramTightToleranceMib turns DLSS-G on anyway: "fg:
-//    video memory is tight (<f> MiB free for <n> MiB); frame generation on
-//    anyway (fg_vram_headroom_mib=auto)" at INFO once per change; a larger
-//    one keeps it off with "not enough video memory: ..." as the reason
-//    (DecideVramMultiplier). The guard's note is the status' vramNote.
-//    A number that keeps DLSS-G off where auto, with the same estimates,
-//    budget and usage, would run it (DecideVramHeadroom) is switched to auto
-//    in the same check, so DLSS-G turns on without a restart: the number's
-//    check lines at INFO, then "fg: fg_vram_headroom_mib=<h> kept frame
-//    generation off; switched to auto and saved it to ac-dlssg.ini" (INFO;
-//    WriteIniKeys on env.config_path, every line of the key in [bridge]) or,
-//    when the save fails, "...; switched to auto until the game is closed;
-//    could not save ac-dlssg.ini: <why>" (WARN), then auto's check lines;
-//    the status' autoFixNote says so for the rest of the session
-//    (VramHeadroomSwitchNote). Once per presenter: the config says auto
-//    from then on.
-//  - the options carry numFramesToGenerate = the multiplier used - 1, and
-//    are sent only when the mode changes or, while on, the hints or the
-//    count change (DlssgOptionsDue); a new count while on sets reset for
-//    that frame. "fg: DLSS-G options: <m>X (numFramesToGenerate <k>)" at the
-//    first eOn of every new count, and the first DLSS-G Present after it logs
-//    "fg: first DLSS-G Present at <m>X (frame <n>): numFramesActuallyPresented
-//    <raw>, status <s>".
-//  - stats: fg_mult=<used> after double_evaluates, before vram_mib.
-// Diagnostic build (GitHub issue 10): the stats line ends with
-// no_evaluate=<n> after vram_mib, the Presents with no DLSS evaluate at all
-// (counted or ignored, FrameCapture::allEvaluates) since the previous one.
-// The in-game panel (spec 6.9), both paths, with env.status and env.control:
-//  - creation: the control record's current requestCounter is the baseline
-//    (a request from before this presenter is never applied), and the
-//    status is published: bridgeState kPanelFgAvailable when Streamline
-//    supports DLSS-G, else kPanelProxyNoFg with the reason as stateReason.
-//  - PresentFrame, first thing after the NGX rescan: one compare of the
-//    control record's seq with the last one seen; when it changed, a seqlock
-//    read (a torn one is retried at the next frame) and DecideControl. A new
-//    request sets the DLSS-G switch exactly as the hotkey does ("fg: panel ->
-//    on|off": the next DLSS-G frame has reset, a failure status is retried),
-//    sets the camera switches for this frame on ("panel: camera_flip_handedness
-//    0 -> 1"; the next DLSS-G frame has reset), asks for a desiredMultiplier
-//    of 2..4 through SetFgMultiplier and applies it in the same frame ("fg:
-//    multiplier <a>X -> <b>X requested"), and with saveAsDefault writes
-//    start_with_fg, both camera switches and fg_multiplier into
-//    env.config_path with WriteIniKeys ("panel: saved ..." and restartNote,
-//    or the WARN "panel: Save as default failed: ..."); the status is
-//    published at once.
-//  - the status is published again after every statistics line (fps, bridge
-//    GPU ms, video memory, per-second counts), at the end of every frame
-//    whose DLSS-G mode or user switch changed, and at the end of a frame
-//    that changed the multiplier's request, Streamline's maximum, the video
-//    memory guard's outcome or note, or switched the headroom to auto; the
-//    final release publishes
-//    kPanelPassThrough, "the game's swap chain was released".
-
 class D3D12Presenter {
 public:
     // Order (spec 6.4, without the Streamline steps of M2):
@@ -276,24 +184,18 @@ public:
     IDXGISwapChain4* Chain() const { return chain_.Get(); }
     bool Stopped() const { return stopped_; }
     bool HasLatencyWaitable() const;
-    bool UsesStreamline() const;
-    // Makes the destructor call StreamlineRuntime::Shutdown after the drain and
-    // before any release (set by the final Release of a Streamline proxy).
-    void ShutdownStreamlineOnRelease();
-    // Frames that reached PresentEnd, and PCL sequencing problems (tests).
-    uint32_t FramesWithMarkers() const;
-    uint32_t MarkerProblems() const;  // abandoned frames + out-of-order calls
+    bool UsesFrameGeneration() const;  // created with the FidelityFX runtime
 
     // M3. The capture coordinator NgxHook reports to (tests feed it directly).
     NgxEvaluateSink* CaptureSink() const;
-    // Streamline accepted DLSS-G on this adapter and its functions resolved.
+    // The FidelityFX runtime is loaded (frame generation can start).
     bool DlssgSupported() const;
     // Counts since creation, the per-second stats fields' totals (tests).
     struct FgTotals {
         uint32_t captures = 0;          // Presents paired with a capture
         uint32_t camera_fresh = 0;      // ... whose camera snapshot was fresh
         uint32_t tagged = 0;            // Presents whose tags and constants Streamline accepted
-        uint32_t fg_frames = 0;         // Presents with DLSS-G on
+        uint32_t fg_frames = 0;         // Presents with FSR FG on
         uint32_t double_evaluates = 0;  // frames with more than one counted evaluate
     };
     FgTotals Totals() const;
@@ -305,7 +207,7 @@ public:
     bool SetFgMultiplier(int multiplier);
     struct FgMultiplierStatus {
         unsigned requested = 2;  // config.fg_multiplier, then SetFgMultiplier
-        unsigned used = 2;       // what the DLSS-G options carry (fg_mult in the stats line)
+        unsigned used = 2;       // what the FSR FG options carry (fg_mult in the stats line)
         uint32_t framesMax = 0;  // Streamline's numFramesToGenerateMax; 0 until it was queried
         bool maxKnown = false;   // framesMax is Streamline's answer (0 then means a failed query: 2X only)
         std::string note;        // why used < requested (the clamp and the video memory fallback); empty otherwise

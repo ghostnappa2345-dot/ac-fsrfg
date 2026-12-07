@@ -1,12 +1,12 @@
 #pragma once
 // The in-game panel's shared sections (spec 6.9). The panel is a window of
-// the CSP Lua app (apps/lua/AcDlssg/AcDlssg.lua), in ReShade mode and in
+// the CSP Lua app (apps/lua/AcFsrfg/AcFsrfg.lua), in ReShade mode and in
 // standalone mode alike:
-//  - Local\AcDlssg.Status.v1: the bridge publishes its state, once per
-//    second from the statistics path and at once on every DLSS-G mode
+//  - Local\AcFsrfg.Status.v1: the bridge publishes its state, once per
+//    second from the statistics path and at once on every FSR FG mode
 //    change and applied panel request; the Lua app only reads it
 //    (ac.readMemoryMappedFile).
-//  - Local\AcDlssg.Control.v1: the Lua app writes the user's requests
+//  - Local\AcFsrfg.Control.v1: the Lua app writes the user's requests
 //    (ac.writeMemoryMappedFile); the bridge reads them at the start of every
 //    PresentFrame (D3D12Presenter).
 // The bridge creates both at bootstrap with PAGE_READWRITE and 4096 bytes,
@@ -26,7 +26,6 @@
 #include <mutex>
 #include <string>
 
-#include "gpu_info.h"
 
 namespace acdb {
 
@@ -39,8 +38,8 @@ constexpr uint32_t kControlVersion = 1;
 enum PanelBridgeState : uint32_t {
     kPanelNotLoaded = 0,    // bootstrap ran, no main-window swap chain was decided yet (stateReason says more)
     kPanelPassThrough = 1,  // the game's chain passes through: stateReason says why
-    kPanelProxyNoFg = 2,    // proxied, but DLSS-G cannot run: stateReason says why
-    kPanelFgAvailable = 3,  // proxied with DLSS-G
+    kPanelProxyNoFg = 2,    // proxied, but FSR FG cannot run: stateReason says why
+    kPanelFgAvailable = 3,  // proxied with FSR FG
 };
 
 // StatusLayout::mode.
@@ -54,7 +53,7 @@ enum PanelModeCode : uint32_t {
 // build shows every value but 0 as a warning.
 enum PanelDriverCode : uint32_t {
     kPanelDriverNone = 0,
-    kPanelDriverWarning = 1,  // a driver profile setting changes DLSS-G: warning holds the first warning
+    kPanelDriverWarning = 1,  // a driver profile setting changes FSR FG: warning holds the first warning
     kPanelDriverNote = 2,     // only notes, nothing to fix: warning holds the first note
 };
 
@@ -66,27 +65,18 @@ enum PanelSpoofCode : uint32_t {
     kPanelSpoofUnidentified = 2,  // a game-folder version.dll that is neither the pin nor MFG-Unlocker
 };
 
-// StatusLayout::rtx30 (PanelSpoofGpu): what the render GPU is for
-// dlssg_for_sm86. The field keeps its name and offset; a window of an
-// earlier build reads every value but 0 as RTX 30.
-enum PanelSpoofGpuCode : uint32_t {
-    kPanelSpoofGpuNone = 0,
-    kPanelSpoofGpuAmpere = 1,  // an SM86 Ampere chip: RTX 30 or the RTX 2050
-    kPanelSpoofGpuTuring = 2,  // an RTX-class Turing chip: RTX 20 (experimental)
+// StatusLayout::fgBackendActive / fgBackendChosen / ControlLayout::desiredBackend.
+enum PanelBackend : uint32_t {
+    kPanelBackendNone = 0,  // none yet (active) / no request (desired)
+    kPanelBackendFsr = 1,   // AMD FSR frame generation
+    kPanelBackendXefg = 2,  // Intel XeSS frame generation (experimental)
 };
 
-inline uint32_t PanelSpoofGpu(SpoofGpu gpu) {
-    switch (gpu) {
-        case SpoofGpu::AmpereSm86: return kPanelSpoofGpuAmpere;
-        case SpoofGpu::TuringRtx: return kPanelSpoofGpuTuring;
-        case SpoofGpu::None: break;
-    }
-    return kPanelSpoofGpuNone;
-}
+// StatusLayout::rtx30: NVIDIA-only in the FSR FG original; kept at its offset, always 0 here.
 
 constexpr size_t kPanelReasonChars = 160;
 constexpr size_t kPanelStateReasonChars = 256;  // pass-through and unsupported-adapter reasons are long
-// A fix whose ac-dlssg.ini could not be saved names the file's path.
+// A fix whose ac-fsrfg.ini could not be saved names the file's path.
 constexpr size_t kPanelAutoFixChars = 384;
 
 struct StatusLayout {
@@ -97,17 +87,17 @@ struct StatusLayout {
     uint32_t ownerPid;    // the process whose bridge publishes
     uint32_t bridgeState; // PanelBridgeState
     uint32_t mode;        // PanelModeCode
-    uint32_t fgOn;        // Streamline has DLSS-G on
+    uint32_t fgOn;        // Streamline has FSR FG on
     uint32_t fgUserOn;    // the user's switch: start_with_fg, then the hotkey and the panel
     uint32_t fgPaused;    // fgOn, but Streamline generated no frame in the last statistics second
-                          // (it pauses DLSS-G while the game window is not focused): FgPausedInSecond
+                          // (it pauses FSR FG while the game window is not focused): FgPausedInSecond
     uint32_t spoofLoaded; // a game-folder version.dll is loaded as the spoof: PanelSpoofCode
     uint32_t rtx30;       // the render GPU for dlssg_for_sm86: PanelSpoofGpuCode (RTX 30 and RTX 2050, or RTX 20)
-    uint32_t vsyncNote;   // VSync was asked for but is not available with DLSS-G here
+    uint32_t vsyncNote;   // VSync was asked for but is not available with FSR FG here
     uint32_t driverWarning;  // PanelDriverCode: a driver profile warning or note (warning holds the text)
     uint32_t cameraFlipHandedness;  // the current camera switches (spec 6.7)
     uint32_t cameraNegateSide;
-    uint32_t startWithFg;     // start_with_fg as in ac-dlssg.ini (after the last save)
+    uint32_t startWithFg;     // start_with_fg as in ac-fsrfg.ini (after the last save)
     uint32_t controlApplied;  // requestCounter of the last control request the bridge applied
     uint32_t saveCounter;     // requestCounter of the last "Save as default" (0: none yet)
     uint32_t saveOk;          // that save succeeded
@@ -119,7 +109,7 @@ struct StatusLayout {
     float capturesPerSec;     // Presents paired with a DLSS capture
     float cameraFreshPerSec;  // ... whose camera snapshot was fresh
     float taggedPerSec;       // Presents with tags and constants
-    char reason[kPanelReasonChars];       // "on", or why DLSS-G is off now
+    char reason[kPanelReasonChars];       // "on", or why FSR FG is off now
     char stateReason[kPanelStateReasonChars];  // why bridgeState is below kPanelFgAvailable
     char warning[kPanelReasonChars];      // the first driver-profile warning, else the first note
     char gpuName[64];                     // the render adapter
@@ -129,7 +119,7 @@ struct StatusLayout {
     // of different builds still agree on them; an older bridge leaves these
     // zero in its 4096-byte section).
     uint32_t fgMultRequested;  // the multiplier asked for: fg_multiplier, then the panel (FgMultiplier().requested)
-    uint32_t fgMultUsed;       // what the DLSS-G options carry (FgMultiplier().used)
+    uint32_t fgMultUsed;       // what the FSR FG options carry (FgMultiplier().used)
     uint32_t fgMultMax;        // the highest multiplier Streamline allows; 0 until it was asked (PanelMultiplierMax)
     char fgMultNote[kPanelReasonChars];   // why fgMultUsed < fgMultRequested (FgMultiplier().note); empty otherwise
     char vramNote[kPanelReasonChars];     // the video memory guard's note: tight, or not enough (DecideVramMultiplier)
@@ -141,7 +131,7 @@ struct StatusLayout {
     char autoFixNote[kPanelAutoFixChars];
     // Appended for RTX 40, where NVIDIA allows 2X only: the render GPU is an
     // Ada chip, and MFG-Unlocker is in the process (the copy the installer
-    // put into ac-dlssg\mfg, or one the user installed), so that the window
+    // put into ac-fsrfg\mfg, or one the user installed), so that the window
     // can tell NVIDIA's limit from an unlock that did not work.
     uint32_t rtx40;
     uint32_t mfgUnlockerLoaded;
@@ -149,9 +139,13 @@ struct StatusLayout {
     // runs ([experimental] triple_fg=1 in triple-screen mode, TripleFgActive),
     // so that the window says that it is experimental.
     uint32_t tripleFg;
+    // Appended for the frame generation backend (fg_backend in ac-fsrfg.ini): PanelBackend values.
+    uint32_t fgBackendActive;  // the library this session runs: kPanelBackendNone until a chain exists
+    uint32_t fgBackendChosen;  // what ac-fsrfg.ini says now, which the next start of the game uses
+    char backendNote[kPanelReasonChars];  // why the chosen library is not the active one; empty otherwise
 };
 
-static_assert(sizeof(StatusLayout) == 1704);
+static_assert(sizeof(StatusLayout) == 1872);
 static_assert(alignof(StatusLayout) == 4);
 static_assert(offsetof(StatusLayout, magic) == 0);
 static_assert(offsetof(StatusLayout, version) == 4);
@@ -197,6 +191,9 @@ static_assert(offsetof(StatusLayout, autoFixNote) == 1308);
 static_assert(offsetof(StatusLayout, rtx40) == 1692);
 static_assert(offsetof(StatusLayout, mfgUnlockerLoaded) == 1696);
 static_assert(offsetof(StatusLayout, tripleFg) == 1700);
+static_assert(offsetof(StatusLayout, fgBackendActive) == 1704);
+static_assert(offsetof(StatusLayout, fgBackendChosen) == 1708);
+static_assert(offsetof(StatusLayout, backendNote) == 1712);
 
 struct ControlLayout {
     uint32_t magic;           // kControlMagic once the app has written a request
@@ -206,13 +203,16 @@ struct ControlLayout {
     uint32_t fgEnabled;       // the desired state of every switch, not only the one clicked
     uint32_t cameraFlipHandedness;
     uint32_t cameraNegateSide;
-    uint32_t saveAsDefault;   // also write start_with_fg, the camera switches and fg_multiplier into ac-dlssg.ini
+    uint32_t saveAsDefault;   // also write start_with_fg, the camera switches and fg_multiplier into ac-fsrfg.ini
     // Appended: 2..4 asks for that multiplier (D3D12Presenter::SetFgMultiplier);
     // 0, what an older window leaves, keeps the current one.
     uint32_t desiredMultiplier;
+    // Appended: 1 (FSR) or 2 (XeFG) asks for that frame generation library at the next start (the bridge writes
+    // fg_backend into ac-fsrfg.ini at once); 0, what an older window leaves, keeps the current choice.
+    uint32_t desiredBackend;
 };
 
-static_assert(sizeof(ControlLayout) == 36);
+static_assert(sizeof(ControlLayout) == 40);
 static_assert(alignof(ControlLayout) == 4);
 static_assert(offsetof(ControlLayout, magic) == 0);
 static_assert(offsetof(ControlLayout, version) == 4);
@@ -223,9 +223,10 @@ static_assert(offsetof(ControlLayout, cameraFlipHandedness) == 20);
 static_assert(offsetof(ControlLayout, cameraNegateSide) == 24);
 static_assert(offsetof(ControlLayout, saveAsDefault) == 28);
 static_assert(offsetof(ControlLayout, desiredMultiplier) == 32);
+static_assert(offsetof(ControlLayout, desiredBackend) == 36);
 
-constexpr wchar_t kStatusSectionName[] = L"Local\\AcDlssg.Status.v1";
-constexpr wchar_t kControlSectionName[] = L"Local\\AcDlssg.Control.v1";
+constexpr wchar_t kStatusSectionName[] = L"Local\\AcFsrfg.Status.v1";
+constexpr wchar_t kControlSectionName[] = L"Local\\AcFsrfg.Control.v1";
 // Larger than both layouts, as the camera section (an existing section keeps its size).
 constexpr DWORD kPanelSectionSize = 4096;
 

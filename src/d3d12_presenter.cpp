@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <exception>
 #include <iterator>
+#include <memory>
 #include <mutex>
 #include <thread>
 
@@ -20,6 +21,7 @@
 #include "capture_slots.h"
 #include "compat.h"
 #include "diag_util.h"
+#include "factory_hook.h"
 #include "fg_policy.h"
 #include "frame_constants.h"
 #include "gpu_info.h"
@@ -29,9 +31,8 @@
 #include "ngx_hook.h"
 #include "panel_control.h"
 #include "panel_status.h"
-#include "pcl_sequencer.h"
+#include "fg_backend.h"
 #include "present_flags.h"
-#include "streamline_runtime.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -48,7 +49,7 @@ constexpr DWORD kGiveUpMs = 4000;     // no progress for this long stops the pre
 constexpr DWORD kPumpSliceMs = 10;
 constexpr uint64_t kDebugStallFrame = 30;
 constexpr DWORD kDebugStallMaxMs = 60000;
-constexpr wchar_t kDebugStallEnv[] = L"ACDLSSG_DEBUG_STALL_MS";
+constexpr wchar_t kDebugStallEnv[] = L"ACFSRFG_DEBUG_STALL_MS";
 
 std::string HrText(const char* what, HRESULT hr) {
     char buf[200];
@@ -170,32 +171,9 @@ std::string Utf8(const std::wstring& w) {
     if (n > 0) WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
     return s;
 }
-constexpr uint32_t kViewport = 0;
-
-// Every loaded module that can be NGX's DLSS-G provider, for the "DLSS-G
-// provider" line: NGX may load the NVIDIA App's copy from its cache (the
-// DLSS-FG override), and NVIDIA Smooth Motion loads the driver's own.
-std::vector<DlssgModuleInfo> LoadedDlssgModules() {
-    std::vector<DlssgModuleInfo> out;
-    for (const LoadedModule& m : LoadedModules()) {
-        const NgxDlssgFile kind = NgxClassifyDlssgFile(m.path.c_str());
-        if (kind == NgxDlssgFile::None) continue;
-        std::string version = kind == NgxDlssgFile::NgxCache ? NgxCacheDlssgVersion(m.path.c_str()) : std::string();
-        if (version.empty()) version = ModuleVersionText(m.module);
-        out.push_back({kind, Utf8(m.path), version});
-    }
-    return out;
-}
 
 // NgxHook is installed once per process, by the first presenter that asks.
 std::atomic<bool> g_ngx_installed{false};
-
-bool SameHints(const DlssgSizeHints& a, const DlssgSizeHints& b) {
-    return a.numBackBuffers == b.numBackBuffers && a.mvecDepthWidth == b.mvecDepthWidth &&
-           a.mvecDepthHeight == b.mvecDepthHeight && a.colorWidth == b.colorWidth && a.colorHeight == b.colorHeight &&
-           a.colorBufferFormat == b.colorBufferFormat && a.mvecBufferFormat == b.mvecBufferFormat &&
-           a.depthBufferFormat == b.depthBufferFormat;
-}
 
 // The file names of the loaded modules NgxHook hooks: every module that
 // exports the NGX D3D11 entry points and passes NgxClassifyModule.
@@ -238,10 +216,8 @@ struct D3D12Presenter::Impl {
     HWND hwnd = nullptr;
 
     // D3D12 side. device12 is always the native device (fences, shared
-    // resources, allocators, lists); on the Streamline path the queue comes
-    // from device_sl and factory is Streamline's factory proxy.
+    // resources, allocators, lists).
     ComPtr<ID3D12Device> device12;
-    ComPtr<ID3D12Device> device_sl;
     ComPtr<ID3D12CommandQueue> queue;
     ComPtr<IDXGIFactory4> factory;
     ComPtr<IDXGIFactory4> factory_native;
@@ -276,14 +252,12 @@ struct D3D12Presenter::Impl {
     bool warned_source = false;
     bool warned_present = false;
 
-    // Streamline path (M2); nullptr is the plain path.
-    StreamlineRuntime* sl = nullptr;
-    bool reflex_on = false;
-    bool shutdown_sl = false;  // ShutdownStreamlineOnRelease
-    PclSequencer pcl;
-    uint32_t frame_index = 0;          // the frame token counter, first frame 1
-    sl::FrameToken* token = nullptr;   // the current frame's token
-    uint32_t frames_with_markers = 0;  // frames that reached PresentEnd
+    // AMD frame generation (the FidelityFX runtime); nullptr is the plain
+    // path of the tests, a D3D12 chain without frame generation.
+    FgBackend* fg = nullptr;
+    uint32_t frame_index = 0;  // counts frames, first frame 1
+    uint32_t last_create_flags = 0;  // the context creation flags of the last frame with inputs
+    bool chain_from_ffx = false;  // the chain is AMD's frame generation swap chain: it needs its shutdown order
 
     // Frame latency of a waitable chain (M1 pacing, see the header).
     HANDLE latency_waitable = nullptr;
@@ -317,16 +291,16 @@ struct D3D12Presenter::Impl {
     int n12 = 0;
     unsigned stalls = 0;  // since creation
 
-    // ACDLSSG_DEBUG_STALL_MS test hook.
+    // ACFSRFG_DEBUG_STALL_MS test hook.
     DWORD debug_stall_ms = 0;
     ComPtr<ID3D12Fence> debug_fence;
     HANDLE debug_cancel = nullptr;
     std::thread debug_thread;
 
-    // M3: DLSS-G.
+    // M3: FSR FG.
     Config config;
     PresenterEnvironment env;
-    bool fg_supported = false;  // slIsFeatureSupported and the DLSS-G functions
+    bool fg_supported = false;  // slIsFeatureSupported and the FSR FG functions
     std::unique_ptr<CaptureSlots> slots;
     // The triple-screen diagnostics (env.triple_diag); before the
     // coordinator, which reports to it, so that it outlives it.
@@ -337,26 +311,25 @@ struct D3D12Presenter::Impl {
     std::unique_ptr<CaptureCoordinator> coordinator;
     bool ngx_attached = false;
     uint32_t ngx_modules_logged = UINT32_MAX;
-    // pcl and token: the render thread's evaluate emits markers too.
-    std::mutex marker_mu;
+    uint32_t ngx_frames_without_provider = 0;  // frames presented while no NGX provider is hooked
+    bool ngx_missing_logged = false;
     bool fg_user_on = true;  // start_with_fg, then the hotkey and the panel
     std::string user_source = "start_with_fg";  // what set fg_user_on last (FgGateInputs::userSource)
     KeyEdge hotkey_edge;
     bool mode_known = false;     // SetDlssgOptions succeeded once
-    bool mode_on = false;        // the DLSS-G mode Streamline has
-    DlssgSizeHints mode_hints;
+    bool mode_on = false;        // the FSR FG mode Streamline has
     bool mode_logged = false;  // the first mode line was written
     bool logged_on = false;    // the last mode line said on
     std::string logged_off_reason;
     ReasonThrottle frame_off_throttle{10000};
-    bool prev_had_inputs = false;  // frame N-1 was presented with DLSS-G on its tags and constants
+    bool prev_had_inputs = false;  // frame N-1 was presented with FSR FG on its tags and constants
     bool prev_tagged = false;
     bool have_prev_camera = false;  // frame N-1's snapshot, for BuildFrameConstants
     CameraLayout prev_camera{};
     std::string state_failure;  // until the next resize or toggle (spec 9)
     VramGuard vram_guard;
     bool logged_no_estimate = false;
-    bool vsync_available = false;  // bIsVsyncSupportAvailable == eTrue
+    bool vsync_available = true;   // AMD frame generation paces with and without VSync
     bool polled_state = false;     // slDLSSGGetState answered at least once while on
     StatusPollClock status_clock;  // when the answer's status is acted on
     FgFailureRetry failure_retry;  // when a failure status is retried by itself (spec 9)
@@ -388,10 +361,10 @@ struct D3D12Presenter::Impl {
     uint32_t on_frames = 0;                   // numFramesToGenerate of the last eOn; 0 before the first
     std::string vram_fallback;                // the guard's fallback note for vram_guard.Wanted()
     std::string vram_note;                    // the guard's last note for the panel (tight, or not enough)
-    uint64_t vram_estimate[5] = {};           // the last DLSS-G estimate per multiplier (2..4)
+    uint64_t vram_estimate[5] = {};           // the last FSR FG estimate per multiplier (2..4)
     bool vram_estimate_ok[5] = {};
-    uint64_t held_estimate = 0;     // the estimate of what DLSS-G holds since its last eOn (eRetainResourcesWhenOff)
-    bool log_first_present = false;  // the next DLSS-G Present is the first at a new numFramesToGenerate
+    uint64_t held_estimate = 0;     // the estimate of what FSR FG holds since its last eOn (eRetainResourcesWhenOff)
+    bool log_first_present = false;  // the next FSR FG Present is the first at a new numFramesToGenerate
     // Spec 6.9: the in-game panel (env.status, env.control).
     PanelStatusChannel* panel_status = nullptr;
     const PanelControlChannel* panel_control = nullptr;
@@ -406,13 +379,10 @@ struct D3D12Presenter::Impl {
     bool published_mode_on = false;
     bool published_user_on = false;
     bool status_due = false;       // a statistics line was written in this frame
-    std::string gate_reason;       // why the last frame was presented without DLSS-G; empty when with it
-    std::string state_reason;      // why DLSS-G cannot run here (status stateReason)
+    std::string gate_reason;       // why the last frame was presented without FSR FG; empty when with it
+    std::string state_reason;      // why FSR FG cannot run here (status stateReason)
     std::string gpu_name;
-    SpoofGpu spoof_gpu = SpoofGpu::None;  // the render adapter for dlssg_for_sm86 (the panel's rtx30)
-    bool rtx40 = false;            // the render adapter is Ada: NVIDIA allows 2X there without MFG-Unlocker
-    bool provider_logged = false;  // the "DLSS-G provider" line was written
-    bool vsync_note = false;       // the last Present planned "VSync not available with DLSS-G"
+    bool vsync_note = false;       // the last Present planned "VSync not available with FSR FG"
     struct PanelNumbers {
         float baseFps = 0;
         float presentedFps = 0;
@@ -426,17 +396,24 @@ struct D3D12Presenter::Impl {
     } panel_numbers;
 
     struct FrameDecision {
-        bool fg = false;   // the gate allows DLSS-G for this Present
+        bool fg = false;   // the gate allows FSR FG for this Present
         bool tag = false;  // tags and constants are set
         std::string reason;
         bool perFrame = false;
         std::string tagPathReason;  // tag_without_fg: why the inputs are incomplete (TagPathReason)
-        sl::Constants constants;
+        FfxFrameParams params;
+        bool synthetic = false;  // fg_synthetic_inputs: our own empty depth / motion vector textures
     };
+
+    bool EnsureSyntheticInputs(UINT w, UINT h);
+    bool logged_synthetic = false;
+    // Crash hunting: who owns this presenter's D3D12 objects, and which of their functions another module detoured.
+    void RunDetourInventory(const char* when, IDXGISwapChain4* chain, bool restore);
+    ComPtr<ID3D12Resource> synth_depth, synth_mvec;
+    UINT synth_w = 0, synth_h = 0;
 
     bool Init(D3D12Presenter& self, const PresenterCreateInfo& info, std::string* err);
     void StartFrame();
-    void EmitMarkers(const std::vector<PclMarker>& markers);  // caller holds marker_mu
     void OnFirstEvaluate();
     void AttachNgx();
     void ProcessNgx();
@@ -446,19 +423,18 @@ struct D3D12Presenter::Impl {
     void SaveDefaults(uint32_t counter, const PanelSettings& settings);
     void PublishStatus();
     void PublishReleased();
-    DlssgSizeHints Hints() const;
     FrameDecision Decide(const FrameCapture& cap);
     void RunVramCheck(unsigned wanted);  // records the result in vram_guard
     void SwitchHeadroomToAuto();
-    bool SetMode(bool on);
     void ApplyPendingMultiplier();
     void QueryFramesMax();
     unsigned UsedMultiplier() const;
+    // "FSR" or "XeFG": the backend in log lines.
+    const char* FgName() const { return fg && std::strcmp(fg->Name(), "xefg") == 0 ? "XeFG" : "FSR"; }
     std::string MultiplierNote() const;
     void LogMode(bool on, const std::string& reason, bool perFrame, const std::string& tagPathReason = {});
     void PollState(bool presentedOn);
     void CountFrame(const FrameCapture& cap, bool tagged, bool fg);
-    void PresentAgain(D3D12Presenter& self);
     void BeforeChainChange(D3D12Presenter& self);
     bool CreateSharedTexture(UINT w, UINT h, std::string* err);
     bool FetchBuffers(D3D12Presenter& self, std::string* err);
@@ -535,7 +511,6 @@ bool D3D12Presenter::Impl::Init(D3D12Presenter& self, const PresenterCreateInfo&
     adapter.As(&adapter3);  // Windows 10 always has it; without it vram_mib is n/a
     char name[128] = {};
     WideCharToMultiByte(CP_UTF8, 0, ad.Description, -1, name, static_cast<int>(sizeof(name)) - 1, nullptr, nullptr);
-    const SpoofGpu spoofGpu = SpoofGpuOf(ad.VendorId, ad.DeviceId, name);
 
     // 2. D3D12 device on that adapter.
     const PFN_D3D12_CREATE_DEVICE create = LoadD3D12CreateDevice(err);
@@ -555,69 +530,42 @@ bool D3D12Presenter::Impl::Init(D3D12Presenter& self, const PresenterCreateInfo&
         device = unwrapped;
     }
     device12 = device;
+    // Diagnostics for the crash hunt: who implements this device (a wrapper
+    // from another mod would show up here).
+    LOGI("presenter: D3D12 device vtable in %s", VtableModuleText(device12.Get()).c_str());
 
-    // Streamline path (spec 6.4 steps 2-4): device, DLSS-G support, device proxy.
-    sl = info.streamline;
-    if (sl) {
-        std::string slErr;
-        if (!sl->SetDevice(device12.Get(), &slErr)) {
-            *err = "Streamline: " + slErr;
+    // AMD path: the FidelityFX runtime creates the swap chain and the frame
+    // generation context on this device. Without it (the tests) the chain is
+    // a plain D3D12 chain.
+    fg = info.fg;
+    if (fg) {
+        fg_supported = fg->Initialized();
+        if (!fg_supported) state_reason = std::string("the ") + fg->DisplayName() + " runtime is not loaded";
+        LOGI("fsr: frame generation runtime %s (%s)", fg_supported ? "loaded" : "not loaded", fg->DisplayName());
+        if (!fg_supported && !config.proxy_without_fg) {
+            *err = state_reason;
             return false;
         }
-        // Streamline now holds this device: a failure from here on must shut
-        // it down before the device is released (Streamline's guide), which
-        // also makes every later chain pass through. Cleared on success.
-        shutdown_sl = true;
-        std::string why;
-        const bool fg = sl->DlssgSupported(ad.AdapterLuid, &why);
-        LOGI("Streamline: DLSS-G %s on this adapter (%s)", fg ? "supported" : "not supported", why.c_str());
-        fg_supported = fg && sl->DlssgFunctionsResolved();
-        if (fg && !fg_supported) why += "; slDLSSGSetOptions or slDLSSGGetState could not be resolved";
-        // Spec criterion 5: without DLSS-G the chain passes through, unless
-        // proxy_without_fg keeps the M2 behaviour.
-        if (!fg_supported) {
-            state_reason = DlssgUnsupportedMessage(why, spoofGpu, env.spoof_loaded);
-            if (!config.proxy_without_fg) {
-                *err = state_reason;
-                return false;
-            }
-            LOGI("presenter: DLSS-G is not supported; the chain is proxied anyway (proxy_without_fg=1)");
-        }
-        void* p = device12.Get();
-        if (!sl->Upgrade(&p) || !p || p == device12.Get()) {
-            *err = "Streamline: slUpgradeInterface(ID3D12Device) failed";
-            return false;
-        }
-        device_sl.Attach(static_cast<ID3D12Device*>(p));
+    } else {
+        state_reason = "no FidelityFX runtime: the plain D3D12 path of the tests";
     }
 
-    // 3. Direct queue (from the device proxy on the Streamline path).
+    // 3. Direct queue.
     D3D12_COMMAND_QUEUE_DESC qd{};
     qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-    ID3D12Device* queueDevice = sl ? device_sl.Get() : device12.Get();
-    hr = queueDevice->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue));
+    hr = device12->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue));
     if (FAILED(hr)) {
         *err = HrText("ID3D12Device::CreateCommandQueue", hr);
         return false;
     }
 
-    // 4. Factory of the adapter (Streamline's proxy of it on the Streamline
-    // path); tearing support from the native factory.
+    // 4. Factory of the adapter; tearing support from it.
     hr = adapter->GetParent(IID_PPV_ARGS(&factory_native));
     if (FAILED(hr)) {
         *err = HrText("IDXGIAdapter::GetParent(IDXGIFactory4)", hr);
         return false;
     }
     factory = factory_native;
-    if (sl) {
-        void* p = factory_native.Get();
-        if (!sl->Upgrade(&p) || !p || p == factory_native.Get()) {
-            *err = "Streamline: slUpgradeInterface(IDXGIFactory) failed";
-            return false;
-        }
-        factory.Reset();
-        factory.Attach(static_cast<IDXGIFactory4*>(p));
-    }
     ComPtr<IDXGIFactory5> factory5;
     if (SUCCEEDED(factory_native.As(&factory5))) {
         BOOL allow = FALSE;
@@ -626,9 +574,10 @@ bool D3D12Presenter::Impl::Init(D3D12Presenter& self, const PresenterCreateInfo&
     }
     chain_flags = tearing ? static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) : 0u;
     // M1 pacing: a game that paces on its waitable object gets one from the
-    // D3D12 chain too. Never on the Streamline chain: its pacer must not be
-    // starved; Reflex paces instead (spec 6.3).
-    if (!sl && (gd.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT))
+    // D3D12 chain too. AMD's frame generation chain always has one: its
+    // documentation asks the application to pace on it so that the CPU does
+    // not run ahead of the GPU.
+    if (fg || (gd.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT))
         chain_flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
 
     // 5. The D3D12 chain on the game window.
@@ -643,19 +592,31 @@ bool D3D12Presenter::Impl::Init(D3D12Presenter& self, const PresenterCreateInfo&
     cd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     cd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
     cd.Flags = chain_flags;
-    ComPtr<IDXGISwapChain1> chain1;
-    hr = factory->CreateSwapChainForHwnd(queue.Get(), hwnd, &cd, nullptr, nullptr, &chain1);
-    if (SUCCEEDED(hr)) hr = chain1 ? chain1.As(&self.chain_) : E_POINTER;
-    if (FAILED(hr)) {
-        *err = HrText("D3D12 CreateSwapChainForHwnd", hr);
-        return false;
+    // Another mod (OptiScaler) sits above this mod's hooks in the factory's vtable and wraps every swap chain
+    // it sees as the game's own: overlay, AMD flip meter, command list proxies. This chain is internal, so
+    // for its creation the factory runs this mod's functions only (factory_isolate in ac-fsrfg.ini).
+    std::unique_ptr<FactoryHookIsolation> isolation(new FactoryHookIsolation(config.factory_isolate));
+    if (fg) {
+        // AMD's swap chain replacement: the SDK creates the DXGI chain and
+        // wraps it; the bridge presents on it as on any IDXGISwapChain4.
+        std::string chainErr;
+        IDXGISwapChain4* created = nullptr;
+        if (!fg->CreateSwapChain(queue.Get(), factory.Get(), hwnd, cd, &created, &chainErr)) {
+            *err = std::string(fg->DisplayName()) + ": " + chainErr;
+            return false;
+        }
+        self.chain_.Attach(created);
+        chain_from_ffx = true;
+    } else {
+        ComPtr<IDXGISwapChain1> chain1;
+        hr = factory->CreateSwapChainForHwnd(queue.Get(), hwnd, &cd, nullptr, nullptr, &chain1);
+        if (SUCCEEDED(hr)) hr = chain1 ? chain1.As(&self.chain_) : E_POINTER;
+        if (FAILED(hr)) {
+            *err = HrText("D3D12 CreateSwapChainForHwnd", hr);
+            return false;
+        }
     }
-    // Spec 6.4 step 8: the chain is already Streamline's proxy; never
-    // slUpgradeInterface on it.
-    if (sl && !sl->IsProxied(self.chain_.Get())) {
-        *err = "Streamline: the D3D12 swap chain is not a Streamline proxy";
-        return false;
-    }
+    isolation.reset();
     if (chain_flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
         hr = self.chain_->SetMaximumFrameLatency(latency);
         if (FAILED(hr))
@@ -730,10 +691,10 @@ bool D3D12Presenter::Impl::Init(D3D12Presenter& self, const PresenterCreateInfo&
             debug_stall_ms = static_cast<DWORD>(std::min<unsigned long>(ms, kDebugStallMaxMs));
             debug_cancel = CreateEventW(nullptr, TRUE, FALSE, nullptr);
             if (!debug_cancel || FAILED(device12->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&debug_fence)))) {
-                LOGW("presenter: ACDLSSG_DEBUG_STALL_MS set but the debug fence could not be created");
+                LOGW("presenter: ACFSRFG_DEBUG_STALL_MS set but the debug fence could not be created");
                 debug_stall_ms = 0;
             } else {
-                LOGW("presenter: ACDLSSG_DEBUG_STALL_MS=%lu: the D3D12 queue will stall on frame %llu",
+                LOGW("presenter: ACFSRFG_DEBUG_STALL_MS=%lu: the D3D12 queue will stall on frame %llu",
                      static_cast<unsigned long>(debug_stall_ms), static_cast<unsigned long long>(kDebugStallFrame));
             }
         }
@@ -742,24 +703,17 @@ bool D3D12Presenter::Impl::Init(D3D12Presenter& self, const PresenterCreateInfo&
     watchdog = std::make_unique<StallWatchdog>(fences.get(), device12.Get());
     watchdog->Start();
 
-    if (sl) {
-        reflex_on = sl->EnableReflexLowLatency();
-        LOGI("Streamline: Reflex low latency %s (lowLatencyAvailable %s)", reflex_on ? "on" : "off",
-             sl->ReflexLowLatencyAvailable() ? "yes" : "no");
-        sl->LogLoadedModules();
-    }
+    if (fg) fg->LogLoadedModules();
     stats_start = GetTickCount64();
 
     gpu_name = name;
-    spoof_gpu = spoofGpu;
-    rtx40 = ArchFromIds(ad.VendorId, ad.DeviceId) == GpuArch::Ada;
-    if (!sl) state_reason = "no Streamline: the plain D3D12 path of the tests";
     if (!fg_supported) gate_reason = "not supported on this adapter";
     LOGI("presenter created: %s (LUID %08lX:%08lX), D3D12 chain %ux%u, %u buffers, flags 0x%X, tearing %s, "
          "frame-latency object %s, hwnd %p, %s",
          name, static_cast<unsigned long>(ad.AdapterLuid.HighPart), static_cast<unsigned long>(ad.AdapterLuid.LowPart),
          width, height, kBuffers, chain_flags, tearing ? "yes" : "no", latency_waitable ? "yes" : "no",
-         static_cast<void*>(hwnd), sl ? "Streamline proxy chain" : "plain chain (no Streamline)");
+         static_cast<void*>(hwnd), fg ? "AMD frame generation chain" : "plain chain (no frame generation)");
+    RunDetourInventory("created", self.chain_.Get(), false);
     uint64_t vramUsage = 0;
     uint64_t vramBudget = 0;
     std::string vramErr;
@@ -770,7 +724,7 @@ bool D3D12Presenter::Impl::Init(D3D12Presenter& self, const PresenterCreateInfo&
         LOGI("presenter: VRAM unknown: %s", vramErr.c_str());
     }
     // Spec 7 step 1 for the first frame: it starts at the end of creation.
-    if (sl) StartFrame();
+    StartFrame();
     // Spec 6.9: a request written before this presenter existed is the
     // baseline, never applied.
     if (panel_control) {
@@ -784,31 +738,17 @@ bool D3D12Presenter::Impl::Init(D3D12Presenter& self, const PresenterCreateInfo&
     PublishStatus();
     // Last: from here on CSP's evaluates reach this presenter.
     AttachNgx();
-    shutdown_sl = false;  // from now on the owner decides (ShutdownStreamlineOnRelease)
     return true;
 }
 
-// Spec 7 step 1: frame token, Reflex sleep, SimulationStart.
-void D3D12Presenter::Impl::StartFrame() {
-    ++frame_index;
-    sl::FrameToken* next = sl->NewFrameToken(frame_index);
-    if (next) sl->ReflexSleep(*next);  // blocks for pacing: outside the lock
-    std::lock_guard<std::mutex> lock(marker_mu);
-    token = next;
-    EmitMarkers(pcl.BeginFrame(frame_index));
-}
-
-void D3D12Presenter::Impl::EmitMarkers(const std::vector<PclMarker>& markers) {
-    if (!token) return;  // the runtime logs the token failure
-    for (PclMarker m : markers) sl->Marker(m, *token);
-}
+// Spec 7 step 1: the next frame. (The Streamline original took a frame token
+// and slept on Reflex here; AMD's API has neither.)
+void D3D12Presenter::Impl::StartFrame() { ++frame_index; }
 
 // Spec 7 step 2, from the render thread: the first qualifying evaluate of the
 // frame ends the simulation and starts the render submission.
 void D3D12Presenter::Impl::OnFirstEvaluate() {
-    if (!sl) return;
-    std::lock_guard<std::mutex> lock(marker_mu);
-    EmitMarkers(pcl.OnEvaluate());
+    // Nothing to mark: AMD's API has no latency markers.
 }
 
 // NgxHook is installed once per process; every presenter attaches its
@@ -818,7 +758,7 @@ void D3D12Presenter::Impl::AttachNgx() {
     if (!g_ngx_installed.exchange(true)) {
         std::string e;
         if (!NgxHook::Get().Install(coordinator.get(), &e))
-            LOGW("NGX hook: installation failed: %s; DLSS-G gets no captures", e.c_str());
+            LOGW("NGX hook: installation failed: %s; FSR FG gets no captures", e.c_str());
     }
     NgxHook::Get().SetSink(coordinator.get());
     ngx_attached = true;
@@ -830,12 +770,23 @@ void D3D12Presenter::Impl::AttachNgx() {
 void D3D12Presenter::Impl::ProcessNgx() {
     NgxHook::Get().ProcessPendingRescan();
     const uint32_t n = NgxHook::Get().HookedModules();
+    // CSP delivers depth and motion vectors only through an NGX provider
+    // (OptiScaler's WINMM.dll / _nvngx.dll in the game folder). With none
+    // hooked a while after the first frame, say so once, with the cause.
+    if (n > 0) {
+        ngx_frames_without_provider = 0;
+    } else if (!ngx_missing_logged && ++ngx_frames_without_provider >= 600) {
+        ngx_missing_logged = true;
+        LOGW("NGX hook: no NGX provider found in this process, so frame generation gets no depth or motion vectors. "
+             "CSP needs OptiScaler's DLSS provider: check that OptiScaler (WINMM.dll plus its OptiScaler folder) is "
+             "installed in the game folder and that DLSS is selected in CSP's graphics settings");
+    }
     if (n == ngx_modules_logged) return;
     ngx_modules_logged = n;
     LOGI("NGX hook: installed on %u module(s): %s", n, NgxModuleNames().c_str());
 }
 
-// Spec 6.9: the hotkey toggles DLSS-G on the present thread, only while the
+// Spec 6.9: the hotkey toggles FSR FG on the present thread, only while the
 // game window has the focus.
 void D3D12Presenter::Impl::PollHotkey() {
     const HWND foreground = GetForegroundWindow();
@@ -850,12 +801,12 @@ void D3D12Presenter::Impl::PollHotkey() {
     SetUserOn(!fg_user_on, "hotkey");
 }
 
-// The user's DLSS-G switch, from the hotkey or the panel (spec 6.9, 8): one
+// The user's FSR FG switch, from the hotkey or the panel (spec 6.9, 8): one
 // state, the same reset rules.
 void D3D12Presenter::Impl::SetUserOn(bool on, const char* source) {
     fg_user_on = on;
     user_source = source;
-    prev_had_inputs = false;  // spec 8: the next DLSS-G frame has reset
+    prev_had_inputs = false;  // spec 8: the next FSR FG frame has reset
     state_failure.clear();   // spec 9: a failure status is retried after a toggle
     failure_retry.Reset();
     LOGI("fg: %s -> %s", source, on ? "on" : "off");
@@ -876,6 +827,7 @@ void D3D12Presenter::Impl::PollPanel(D3D12Presenter& self) {
     current.flipHandedness = config.camera_flip_handedness;
     current.negateSide = config.camera_negate_side;
     current.multiplier = mult.Requested();
+    current.backend = config.fg_backend == FgBackendChoice::XeFg ? kPanelBackendXefg : kPanelBackendFsr;
     const ControlDecision d = DecideControl(control_applied, ControlRequestFrom(c), current);
     if (!d.apply) return;
     control_applied = c.requestCounter;
@@ -883,6 +835,17 @@ void D3D12Presenter::Impl::PollPanel(D3D12Presenter& self) {
     // The 2X/3X/4X buttons: SetFgMultiplier, applied now rather than later
     // in this frame, so that the status below shows it.
     if (d.multiplierChanged && self.SetFgMultiplier(static_cast<int>(d.next.multiplier))) ApplyPendingMultiplier();
+    // The frame generation library cannot change while the game runs: fg_backend is written at once and
+    // applies at the next start.
+    if (d.backendChanged) {
+        std::string backendErr = "no ac-fsrfg.ini path";
+        const bool ok = !config_path.empty() &&
+                        WriteIniKeys(config_path, "bridge", SavedBackendKeys(d.next.backend), &backendErr);
+        restart_note = PanelBackendNote(d.next.backend, ok, backendErr);
+        if (ok) config.fg_backend = d.next.backend == kPanelBackendXefg ? FgBackendChoice::XeFg : FgBackendChoice::Fsr;
+        LOGI("panel: fg_backend %s -> %s (%s)", current.backend == kPanelBackendXefg ? "xefg" : "fsr",
+             d.next.backend == kPanelBackendXefg ? "xefg" : "fsr", ok ? "saved, applies at the next start" : backendErr.c_str());
+    }
     if (d.flipChanged)
         LOGI("panel: camera_flip_handedness %d -> %d", current.flipHandedness ? 1 : 0, d.next.flipHandedness ? 1 : 0);
     if (d.negateChanged)
@@ -890,17 +853,17 @@ void D3D12Presenter::Impl::PollPanel(D3D12Presenter& self) {
     if (d.flipChanged || d.negateChanged) {
         config.camera_flip_handedness = d.next.flipHandedness;
         config.camera_negate_side = d.next.negateSide;
-        prev_had_inputs = false;  // the next DLSS-G frame has reset
+        prev_had_inputs = false;  // the next FSR FG frame has reset
     }
     if (d.save) SaveDefaults(c.requestCounter, d.next);
     PublishStatus();
 }
 
 // "Save as default": start_with_fg, the camera switches and fg_multiplier
-// into ac-dlssg.ini, key by key. They apply at the next start: restartNote.
+// into ac-fsrfg.ini, key by key. They apply at the next start: restartNote.
 void D3D12Presenter::Impl::SaveDefaults(uint32_t counter, const PanelSettings& settings) {
     save_counter = counter;
-    std::string err = "no ac-dlssg.ini path";
+    std::string err = "no ac-fsrfg.ini path";
     save_ok = !config_path.empty() && WriteIniKeys(config_path, "bridge", SavedDefaultKeys(settings), &err);
     restart_note = PanelRestartNote(restart_note, true, save_ok);
     if (!save_ok) {
@@ -909,6 +872,7 @@ void D3D12Presenter::Impl::SaveDefaults(uint32_t counter, const PanelSettings& s
     }
     config.start_with_fg = settings.fgUserOn;
     config.fg_multiplier = settings.multiplier;
+    config.fg_backend = settings.backend == kPanelBackendXefg ? FgBackendChoice::XeFg : FgBackendChoice::Fsr;
     LOGI("panel: saved start_with_fg=%d camera_flip_handedness=%d camera_negate_side=%d fg_multiplier=%u to %s",
          settings.fgUserOn ? 1 : 0, settings.flipHandedness ? 1 : 0, settings.negateSide ? 1 : 0,
          settings.multiplier, Utf8(config_path).c_str());
@@ -928,14 +892,14 @@ void D3D12Presenter::Impl::PublishStatus() {
     const std::string multNote = MultiplierNote();
     const PanelNumbers& n = panel_numbers;
     panel_status->Update([&](StatusLayout& s) {
-        s.bridgeState = sl && fg_supported ? kPanelFgAvailable : kPanelProxyNoFg;
+        s.bridgeState = fg && fg_supported ? kPanelFgAvailable : kPanelProxyNoFg;
         s.fgOn = mode_on ? 1u : 0u;
         s.fgUserOn = fg_user_on ? 1u : 0u;
         s.fgPaused = mode_on && n.fgPaused ? 1u : 0u;
-        s.spoofLoaded = env.spoof_panel;
-        s.rtx30 = PanelSpoofGpu(spoof_gpu);
-        s.rtx40 = rtx40 ? 1u : 0u;
-        s.mfgUnlockerLoaded = env.mfg_loaded ? 1u : 0u;
+        s.spoofLoaded = 0;  // NVIDIA-only fields of the panel layout, unused here
+        s.rtx30 = 0;
+        s.rtx40 = 0;
+        s.mfgUnlockerLoaded = 0;
         s.tripleFg = env.triple_fg ? 1u : 0u;
         s.vsyncNote = vsync_note ? 1u : 0u;
         s.cameraFlipHandedness = config.camera_flip_handedness ? 1u : 0u;
@@ -956,6 +920,9 @@ void D3D12Presenter::Impl::PublishStatus() {
         CopyText(s.stateReason, fg_supported ? std::string() : state_reason);
         CopyText(s.gpuName, gpu_name);
         CopyText(s.hotkey, hotkey);
+        s.fgBackendActive = !fg ? kPanelBackendNone
+                                : (std::strcmp(fg->Name(), "xefg") == 0 ? kPanelBackendXefg : kPanelBackendFsr);
+        s.fgBackendChosen = config.fg_backend == FgBackendChoice::XeFg ? kPanelBackendXefg : kPanelBackendFsr;
         s.fgMultRequested = mult.Requested();
         s.fgMultUsed = UsedMultiplier();
         s.fgMultMax = PanelMultiplierMax(mult.MaxKnown(), mult.FramesMax());
@@ -981,20 +948,44 @@ void D3D12Presenter::Impl::PublishReleased() {
     });
 }
 
-// The size and format hints for slDLSSGSetOptions and the estimate: the
-// Streamline chain's back buffers, the depth slot (R32_FLOAT) and the last
-// captured motion vectors.
-DlssgSizeHints D3D12Presenter::Impl::Hints() const {
-    DlssgSizeHints h;
-    h.numBackBuffers = kBuffers;
-    h.colorWidth = width;
-    h.colorHeight = height;
-    h.colorBufferFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
-    h.depthBufferFormat = DXGI_FORMAT_R32_FLOAT;
-    h.mvecDepthWidth = last_mvec_w;
-    h.mvecDepthHeight = last_mvec_h;
-    h.mvecBufferFormat = last_mvec_format;
-    return h;
+void D3D12Presenter::Impl::RunDetourInventory(const char* when, IDXGISwapChain4* chain, bool restore) {
+    LOGI("detour: [%s] vtable owners: device %s, queue %s, command list %s, allocator %s, swap chain %s", when,
+         VtableModuleText(device12.Get()).c_str(), VtableModuleText(queue.Get()).c_str(),
+         VtableModuleText(list[0].Get()).c_str(), VtableModuleText(alloc[0].Get()).c_str(),
+         chain ? VtableModuleText(chain).c_str() : "-");
+    int restored = 0;
+    restored += LogVtableDetours("ID3D12Device", device12.Get(), 44, restore);
+    restored += LogVtableDetours("ID3D12CommandQueue", queue.Get(), 19, restore);
+    restored += LogVtableDetours("ID3D12GraphicsCommandList", list[0].Get(), 60, restore);
+    if (chain) restored += LogVtableDetours("IDXGISwapChain", chain, 18, restore);
+    LOGI("detour: [%s] done%s", when, restore ? (restored ? " (some detours undone)" : " (none undone)") : "");
+}
+
+// fg_synthetic_inputs: empty depth (R32_FLOAT) and motion vector (R16G16_FLOAT) textures of the render size.
+bool D3D12Presenter::Impl::EnsureSyntheticInputs(UINT w, UINT h) {
+    if (synth_depth && synth_mvec && synth_w == w && synth_h == h) return true;
+    auto make = [&](DXGI_FORMAT fmt) {
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        rd.Width = w;
+        rd.Height = h;
+        rd.DepthOrArraySize = 1;
+        rd.MipLevels = 1;
+        rd.Format = fmt;
+        rd.SampleDesc.Count = 1;
+        ComPtr<ID3D12Resource> r;
+        if (FAILED(device12->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON,
+                                                     nullptr, IID_PPV_ARGS(&r))))
+            r.Reset();
+        return r;
+    };
+    synth_depth = make(DXGI_FORMAT_R32_FLOAT);
+    synth_mvec = make(DXGI_FORMAT_R16G16_FLOAT);
+    synth_w = w;
+    synth_h = h;
+    return synth_depth && synth_mvec;
 }
 
 // Spec 7 step 5.4 plus the video memory guard (6.11).
@@ -1009,9 +1000,9 @@ D3D12Presenter::Impl::FrameDecision D3D12Presenter::Impl::Decide(const FrameCapt
     if (!state_failure.empty() && failure_retry.Due(GetTickCount64())) {
         // Spec 9: a failure is also retried by itself, not only after a
         // toggle or a resize (FgFailureRetry).
-        LOGI("fg: DLSS-G is retried by itself (attempt %u) after: %s", failure_retry.Attempt(), state_failure.c_str());
+        LOGI("fg: FSR FG is retried by itself (attempt %u) after: %s", failure_retry.Attempt(), state_failure.c_str());
         state_failure.clear();
-        prev_had_inputs = false;  // spec 8: the next DLSS-G frame has reset
+        prev_had_inputs = false;  // spec 8: the next FSR FG frame has reset
     }
     g.stateFailure = state_failure;
     g.stalled = stalled;
@@ -1068,10 +1059,43 @@ D3D12Presenter::Impl::FrameDecision D3D12Presenter::Impl::Decide(const FrameCapt
         in.prevFrameHadInputs = prev_had_inputs && !originChanged;
         in.options.flipHandedness = config.camera_flip_handedness;
         in.options.negateSide = config.camera_negate_side;
-        g.constantsOk = BuildFrameConstants(in, &d.constants, &g.constantsWhy);
+        in.options.jitterSign = config.fsr_jitter_sign;
+        in.options.flipMotionVectors = config.fsr_flip_mv;
+        g.constantsOk = BuildFrameParams(in, &d.params, &g.constantsWhy);
         if (g.constantsOk && !logged_constants) {
             logged_constants = true;
-            LOGI("constants: %s", FormatConstantsForLog(d.constants).c_str());
+            LOGI("fsr: frame inputs: %s", FormatParamsForLog(d.params).c_str());
+        }
+    }
+    if (config.fg_synthetic_inputs == 2 || (config.fg_synthetic_inputs == 1 && !cap.captured)) {
+        // Bisection mode: no DLSS evaluate (no OptiScaler) and no camera needed.
+        g.captured = true;
+        g.captureReason.clear();
+        g.forcedOff = false;
+        g.mvScaleMissing = false;
+        g.cameraOk = true;
+        g.cameraFresh = true;
+        g.cameraFlags = 0;
+        g.constantsOk = true;
+        FfxFrameParams& sp = d.params;
+        sp = FfxFrameParams();
+        sp.cameraPos[1] = 1.0f;
+        sp.cameraUp[1] = 1.0f;
+        sp.cameraRight[0] = 1.0f;
+        sp.cameraFwd[2] = 1.0f;
+        sp.cameraNear = 0.1f;
+        sp.cameraFar = 20000.0f;
+        sp.cameraFovY = 0.9425f;
+        sp.renderW = width * 3 / 4;
+        sp.renderH = height * 3 / 4;
+        sp.mvScaleX = -static_cast<float>(sp.renderW);
+        sp.mvScaleY = -static_cast<float>(sp.renderH);
+        d.synthetic = true;
+        if (!logged_synthetic) {
+            logged_synthetic = true;
+            LOGW("fg: fg_synthetic_inputs=%d: frame generation runs on empty depth and motion vectors (bisection mode; "
+                 "the picture is not right)",
+                 config.fg_synthetic_inputs);
         }
     }
     FgGateResult gate = DecideFg(g);
@@ -1087,13 +1111,8 @@ D3D12Presenter::Impl::FrameDecision D3D12Presenter::Impl::Decide(const FrameCapt
             gate = DecideFg(g);
         }
     }
-    if (!token) gate = FgGateResult{false, "no Streamline frame token", true};
-    // A new numFramesToGenerate while DLSS-G is on starts a new history, as
-    // a toggle does (spec 8).
-    if (gate.on && g.constantsOk && mode_known && mode_on && FramesToGenerate(UsedMultiplier()) != mode_frames)
-        d.constants.reset = sl::Boolean::eTrue;
     d.fg = gate.on;
-    d.tag = token && ShouldTag(g, gate, config.tag_without_fg);
+    d.tag = ShouldTag(g, gate, config.tag_without_fg);
     d.reason = gate.reason;
     d.perFrame = gate.perFrame;
     d.tagPathReason = TagPathReason(g, gate, config.tag_without_fg);
@@ -1103,11 +1122,11 @@ D3D12Presenter::Impl::FrameDecision D3D12Presenter::Impl::Decide(const FrameCapt
 // Spec 6.11: the estimate for the current sizes and the wanted multiplier
 // against the free budget; when it does not fit and the multiplier is above
 // 2X, the 2X estimate too (DecideVramMultiplier). Only the growth over what
-// DLSS-G already holds has to fit (DecideVram). A failed estimate checks the
+// FSR FG already holds has to fit (DecideVram). A failed estimate checks the
 // headroom only (review findings SL-6 and F2). The checks are logged at INFO
 // when the outcome changes and at DEBUG otherwise, so a lasting refusal is
 // not logged every 60 frames. A number as fg_vram_headroom_mib that keeps
-// DLSS-G off where auto, with the same estimates, budget and usage, would run
+// FSR FG off where auto, with the same estimates, budget and usage, would run
 // it (DecideVramHeadroom) is switched to auto at once: the number's checks
 // are logged at INFO, then SwitchHeadroomToAuto, then auto's checks, whose
 // decision the guard records.
@@ -1132,20 +1151,25 @@ void D3D12Presenter::Impl::RunVramCheck(unsigned wanted) {
         c.in.budgetBytes = budget;
         c.in.usageBytes = usage;
         c.in.heldBytes = held_estimate;
-        sl::DLSSGState st;
-        const sl::Result r = sl->GetDlssgState(true, FramesToGenerate(m), Hints(), &st);
-        c.in.estimateOk = r == sl::Result::eOk;
+        // The frame generation context's video memory from AMD's query, for
+        // the display size and the flags the context would be created with.
+        uint64_t estimate = 0;
+        std::string queryErr;
+        FfxContextKey key;
+        key.displayW = width;
+        key.displayH = height;
+        key.createFlags = last_create_flags;
+        c.in.estimateOk = fg && fg->QueryMemory(device12.Get(), key, &estimate, &queryErr);
         const unsigned slot = m < 5 ? m : 4;
         vram_estimate_ok[slot] = c.in.estimateOk;
         if (c.in.estimateOk) {
-            c.in.estimateBytes = st.estimatedVRAMUsageInBytes;
-            vram_estimate[slot] = c.in.estimateBytes;
-            vsync_available = st.bIsVsyncSupportAvailable == sl::Boolean::eTrue;
+            c.in.estimateBytes = estimate;
+            vram_estimate[slot] = estimate;
         } else if (!logged_no_estimate) {
             logged_no_estimate = true;
-            LOGW("fg: no DLSS-G video memory estimate (%s); the video memory check uses the headroom only (logged "
-                 "once)",
-                 SlResultName(r));
+            LOGW("fg: no frame generation video memory estimate (%s); the video memory check uses the headroom only "
+                 "(logged once)",
+                 queryErr.c_str());
         }
         c.check = DecideVram(c.in);
         return c;
@@ -1163,7 +1187,7 @@ void D3D12Presenter::Impl::RunVramCheck(unsigned wanted) {
             std::snprintf(estimate, sizeof(estimate), "%llu MiB",
                           static_cast<unsigned long long>(c.in.estimateBytes / (1024 * 1024)));
         if (!budgetKnown) {
-            LogWrite(level, "fg: video memory check skipped (%s); DLSS-G estimate %s at %uX", why.c_str(), estimate,
+            LogWrite(level, "fg: video memory check skipped (%s); FSR FG estimate %s at %uX", why.c_str(), estimate,
                      c.multiplier);
             return;
         }
@@ -1172,8 +1196,8 @@ void D3D12Presenter::Impl::RunVramCheck(unsigned wanted) {
             std::snprintf(held, sizeof(held), " (%llu MiB already held)",
                           static_cast<unsigned long long>(c.in.heldBytes / (1024 * 1024)));
         LogWrite(level,
-                 "fg: video memory check at %uX: DLSS-G estimate %s%s + headroom %u MiB%s, budget %llu MiB, usage "
-                 "%llu MiB: %s; VSync with DLSS-G %s",
+                 "fg: video memory check at %uX: FSR FG estimate %s%s + headroom %u MiB%s, budget %llu MiB, usage "
+                 "%llu MiB: %s; VSync with FSR FG %s",
                  c.multiplier, estimate, held, c.in.headroomMib, c.autoHeadroom ? " (auto)" : "",
                  static_cast<unsigned long long>(budget / (1024 * 1024)),
                  static_cast<unsigned long long>(usage / (1024 * 1024)), c.check.ok ? "ok" : c.check.reason.c_str(),
@@ -1186,7 +1210,7 @@ void D3D12Presenter::Impl::RunVramCheck(unsigned wanted) {
     VramMultiplierDecision d =
         DecideVramMultiplier(wanted, atWanted.check, asked2x ? &at2x.check : nullptr, atWanted.autoHeadroom);
     if (!atWanted.autoHeadroom && !d.check.ok) {
-        // Spec 6.11: would auto run DLSS-G where the number keeps it off?
+        // Spec 6.11: would auto run FSR FG where the number keeps it off?
         // atWanted refused, so a higher wanted multiplier has its 2X check.
         const Checked autoWanted = withAuto(atWanted);
         const bool auto2x = asked2x && !autoWanted.check.ok;
@@ -1211,13 +1235,13 @@ void D3D12Presenter::Impl::RunVramCheck(unsigned wanted) {
     logCheck(atWanted, level);
     if (asked2x) logCheck(at2x, level);
     if (!d.fallback.empty()) LogWrite(level, "fg: %s", d.fallback.c_str());
-    // fg_vram_headroom_mib=auto: DLSS-G on although 2X falls a little short.
+    // fg_vram_headroom_mib=auto: FSR FG on although 2X falls a little short.
     if (d.tight) LogWrite(level, "fg: %s", d.note.c_str());
 }
 
-// Spec 6.11: a number as fg_vram_headroom_mib kept DLSS-G off where auto
+// Spec 6.11: a number as fg_vram_headroom_mib kept FSR FG off where auto
 // runs it. The session uses auto from now on, auto is written into
-// ac-dlssg.ini key by key (every line of the key in [bridge]), and the
+// ac-fsrfg.ini key by key (every line of the key in [bridge]), and the
 // panel's autoFixNote says so; a failed save still leaves auto for the
 // session. Once per session: afterwards the config says auto (and only one
 // presenter per process runs Streamline, spec 6.3 "Final Release").
@@ -1225,7 +1249,7 @@ void D3D12Presenter::Impl::SwitchHeadroomToAuto() {
     const unsigned number = config.fg_vram_headroom_mib;
     config.fg_vram_headroom_auto = true;
     config.fg_vram_headroom_mib = 0;  // as ParseConfig leaves it for auto
-    std::string err = "no ac-dlssg.ini path";
+    std::string err = "no ac-fsrfg.ini path";
     const bool saved =
         !config_path.empty() && WriteIniKeys(config_path, "bridge", {{"fg_vram_headroom_mib", "auto"}}, &err);
     const std::string line = VramHeadroomSwitchLog(number, saved, err);
@@ -1237,35 +1261,6 @@ void D3D12Presenter::Impl::SwitchHeadroomToAuto() {
     status_due = true;  // the panel shows the note at the end of this frame
 }
 
-// slDLSSGSetOptions only when the mode, or while on the size hints or the
-// number of frames to generate, change (spec 6.8, DlssgOptionsDue). Returns
-// the mode Streamline has afterwards.
-bool D3D12Presenter::Impl::SetMode(bool on) {
-    if (!sl || !fg_supported) return false;
-    const DlssgSizeHints h = Hints();
-    uint32_t count = FramesToGenerate(UsedMultiplier());
-    if (!DlssgOptionsDue(mode_known, mode_on, mode_frames, SameHints(h, mode_hints), on, count)) return mode_on;
-    // A count only once numFramesToGenerateMax is known: sl.dlss_g refuses a
-    // larger one. eOff keeps the count Streamline has.
-    QueryFramesMax();
-    count = !on && mode_known ? mode_frames : FramesToGenerate(UsedMultiplier());
-    if (sl->SetDlssgOptions(on, count, h) == sl::Result::eOk) {
-        mode_known = true;
-        mode_on = on;
-        mode_hints = h;
-        mode_frames = count;
-        if (on && count != on_frames) {
-            on_frames = count;
-            const unsigned m = count + 1;
-            // From now on DLSS-G holds this multiplier's resources.
-            held_estimate = m < 5 && vram_estimate_ok[m] ? vram_estimate[m] : 0;
-            log_first_present = true;
-            LOGI("fg: DLSS-G options: %uX (numFramesToGenerate %u)", m, count);
-        }
-    }
-    return mode_on;
-}
-
 // Multi frame generation (spec 6.8): the last SetFgMultiplier request, on
 // the presenting thread, with the rules of a toggle.
 void D3D12Presenter::Impl::ApplyPendingMultiplier() {
@@ -1274,45 +1269,19 @@ void D3D12Presenter::Impl::ApplyPendingMultiplier() {
     const unsigned before = mult.Requested();
     if (!mult.Request(static_cast<unsigned>(requested))) return;
     LOGI("fg: multiplier %uX -> %uX requested", before, mult.Requested());
-    prev_had_inputs = false;  // spec 8: the next DLSS-G frame has reset
+    prev_had_inputs = false;  // spec 8: the next FSR FG frame has reset
     state_failure.clear();    // spec 9: a failure status is retried
     failure_retry.Reset();
     status_due = true;        // the panel shows the request at the end of this frame
 }
 
-// Spec 6.8: numFramesToGenerateMax before options carry a count, and again
-// after a new request. sl.dlss_g 2.14.1 sets it at plugin startup from NGX's
-// DLSSG.MultiFrameCountMax (capped at 5, and 1 when NGX does not report it)
-// and refuses a larger numFramesToGenerate in slDLSSGSetOptions.
+// The backend's maximum number of generated frames per real one: 1 for AMD's
+// swap chain (2X), what the library allows for XeFG (up to 3, 4X). Known once
+// the swap chain exists. Answered once per request so that the multiplier
+// tracker and the panel keep their usual flow.
 void D3D12Presenter::Impl::QueryFramesMax() {
-    if (!sl || !fg_supported || !mult.QueryDue()) return;
-    sl::DLSSGState st;
-    const sl::Result r = sl->GetDlssgState(false, 1, Hints(), &st);
-    uint32_t max = 0;
-    if (r == sl::Result::eOk)
-        max = st.numFramesToGenerateMax;
-    else
-        LOGW("fg: slDLSSGGetState failed (%s); numFramesToGenerateMax unknown, 2X only", SlResultName(r));
-    const bool newMax = !mult.MaxKnown() || max != mult.FramesMax();
-    if (newMax)
-        LOGI("fg: Streamline allows up to %uX (numFramesToGenerateMax %u)", max > 1 ? max + 1 : 2u, max);
-    // NGX has loaded the DLSS-G provider by now; MFG-Unlocker patches only
-    // the versions it knows, and NGX may take another copy than ac-dlssg\sl's.
-    if (!provider_logged) {
-        provider_logged = true;
-        LOGI("fg: %s", DlssgProviderLine(LoadedDlssgModules()).c_str());
-    }
-    if (newMax) {
-        const MfgLogLine line = MfgUnlockLogLine(rtx40, env.mfg_loaded, max);
-        if (!line.text.empty()) {
-            if (line.warn) {
-                LOGW("mfg-unlocker: %s", line.text.c_str());
-            } else {
-                LOGI("mfg-unlocker: %s", line.text.c_str());
-            }
-        }
-    }
-    const std::string note = mult.OnFramesMax(max);
+    if (!fg || !fg_supported || !mult.QueryDue()) return;
+    const std::string note = mult.OnFramesMax(fg->MaxGeneratedFrames());
     if (!note.empty()) LOGI("fg: %s", note.c_str());
     status_due = true;  // the panel's fgMultMax, fgMultUsed and note
 }
@@ -1324,93 +1293,55 @@ unsigned D3D12Presenter::Impl::UsedMultiplier() const {
 std::string D3D12Presenter::Impl::MultiplierNote() const {
     const bool fellBack =
         vram_guard.Passed() && vram_guard.Wanted() == mult.Wanted() && vram_guard.Granted() < mult.Wanted();
-    const std::string hint = MultiplierGpuHint(rtx40, env.mfg_loaded, mult.MaxKnown(), mult.FramesMax());
-    return FgMultiplierNote(ClampNoteWithHint(mult.ClampNote(), hint), fellBack ? vram_fallback : std::string());
+    return FgMultiplierNote(mult.ClampNote(), fellBack ? vram_fallback : std::string());
 }
 
-// "fg: DLSS-G on" / "fg: DLSS-G off (<reason>)" on every mode change, and
+// "fg: FSR FG on" / "fg: FSR FG off (<reason>)" on every mode change, and
 // when a lasting off reason changes; per-frame reasons are throttled WARNs,
 // and so is tagPathReason, the per-frame reason behind a lasting one that
 // tag_without_fg reports (TagPathReason).
 void D3D12Presenter::Impl::LogMode(bool on, const std::string& reason, bool perFrame,
                                    const std::string& tagPathReason) {
     if (on) {
-        if (!mode_logged || !logged_on) LOGI("fg: DLSS-G on");
+        if (!mode_logged || !logged_on) LOGI("fg: %s FG on", FgName());
         mode_logged = true;
         logged_on = true;
         logged_off_reason.clear();
         return;
     }
     if (!mode_logged || logged_on || (!perFrame && reason != logged_off_reason)) {
-        LOGI("fg: DLSS-G off (%s)", reason.c_str());
+        LOGI("fg: %s FG off (%s)", FgName(), reason.c_str());
         logged_off_reason = reason;
     }
     mode_logged = true;
     logged_on = false;
     const std::string& warn = perFrame ? reason : tagPathReason;
     if (!warn.empty() && frame_off_throttle.ShouldLog(warn, GetTickCount64()))
-        LOGW("fg: frame without DLSS-G: %s", warn.c_str());
+        LOGW("fg: frame without %s FG: %s", FgName(), warn.c_str());
 }
 
-// After every Present: presentedOn is whether DLSS-G was on at it. After a
-// DLSS-G Present, slDLSSGGetState without options (only the estimate is
-// expensive, DLSS-G guide 13.0) gives that Present's generated frames
-// (review finding SL-1). Every 60 frames (StatusPollClock) the same answer's
-// status, or a failed call, keeps DLSS-G off until the next resize or toggle,
-// or until FgFailureRetry retries it by itself (spec 6.8, 9).
+// After every Present: presentedOn is whether frame generation was on at it.
+// AMD's API reports no per-present state, so a presented frame with it on
+// counts as one generated frame. Failures come from Prepare, Configure and
+// the context creation in Deliver (state_failure, retried by FgFailureRetry).
 void D3D12Presenter::Impl::PollState(bool presentedOn) {
-    if (!sl || !fg_supported) return;
+    if (!fg || !fg_supported) return;
     status_clock.Frame();
     if (!presentedOn) return;
-    const bool statusDue = status_clock.Due(true);
-    if (statusDue) status_clock.Polled();
-    sl::DLSSGState st;
-    const sl::Result r = sl->GetDlssgState(false, 1, Hints(), &st);
-    if (r != sl::Result::eOk) {
-        if (!statusDue) return;  // the runtime logs the failure, throttled
-        state_failure = std::string("query failed: ") + SlResultName(r);
-        const uint64_t retryMs = failure_retry.Failed(true, GetTickCount64());
-        LOGW("fg: slDLSSGGetState failed (%s); DLSS-G stays off, is retried by itself in %llu s (attempt %u), or at "
-             "the next resize or toggle",
-             SlResultName(r), static_cast<unsigned long long>(retryMs / 1000), failure_retry.Attempt());
-        return;
-    }
-    vsync_available = st.bIsVsyncSupportAvailable == sl::Boolean::eTrue;
     polled_state = true;
-    const uint32_t generated = GeneratedFramesAtPresent(st.numFramesActuallyPresented);
-    stats_generated += generated;
+    stats_generated += fg->GeneratedFramesLastPresent();
     if (log_first_present) {
-        // The raw value at every new multiplier settles its reading in game.
         log_first_present = false;
-        LOGI("fg: first DLSS-G Present at %uX (frame %u): numFramesActuallyPresented %u, status %s", mode_frames + 1,
-             frame_index, st.numFramesActuallyPresented, DlssgStatusText(static_cast<uint32_t>(st.status)).c_str());
+        LOGI("fg: first frame generation Present (frame %u)", frame_index);
     }
-    if (state_answers_logged < kStateAnswersLogged) {
-        // The raw value settles in game which reading of it holds.
-        ++state_answers_logged;
-        LOGI("fg: slDLSSGGetState after a DLSS-G Present (frame %u): numFramesActuallyPresented %u, status %s",
-             frame_index, st.numFramesActuallyPresented, DlssgStatusText(static_cast<uint32_t>(st.status)).c_str());
-    }
-    if (generated > 0 && !logged_active) {
+    if (!logged_active) {
         logged_active = true;
-        LOGI("fg: DLSS-G active");
-        sl->LogLoadedModules();  // spec 6.8: again when DLSS-G first reports active
+        LOGI("fg: frame generation active");
+        fg->LogLoadedModules();
+        RunDetourInventory("frame generation active", nullptr, false);
     }
-    if (!statusDue) return;
-    const uint32_t status = static_cast<uint32_t>(st.status);
-    if (status != 0) {
-        state_failure = DlssgStatusText(status);
-        const uint64_t retryMs = failure_retry.Failed(FgStatusRetryable(status), GetTickCount64());
-        if (retryMs > 0) {
-            LOGW("fg: DLSS-G status %s; DLSS-G stays off, is retried by itself in %llu s (attempt %u), or at the next "
-                 "resize or toggle",
-                 state_failure.c_str(), static_cast<unsigned long long>(retryMs / 1000), failure_retry.Attempt());
-        } else {
-            LOGW("fg: DLSS-G status %s; DLSS-G stays off until the next resize or toggle", state_failure.c_str());
-        }
-    } else {
-        failure_retry.Ok(GetTickCount64());
-    }
+    // A minute of working presents after a failure starts its backoff over.
+    failure_retry.Ok(GetTickCount64());
 }
 
 void D3D12Presenter::Impl::CountFrame(const FrameCapture& cap, bool tagged, bool fg) {
@@ -1432,71 +1363,6 @@ void D3D12Presenter::Impl::CountFrame(const FrameCapture& cap, bool tagged, bool
     }
 }
 
-// Spec 6.3 "Resizing" step 1: the last frame once more, D3D12 side only
-// (spec 7 steps 5-7), with its own frame token and the full marker sequence
-// and DLSS-G already set to eOff. Not a CSP frame: no statistics, no latency
-// release.
-void D3D12Presenter::Impl::PresentAgain(D3D12Presenter& self) {
-    if (self.stopped_ || stalled || !have_csp_present || !fences) return;
-    const UINT idx = self.chain_->GetCurrentBackBufferIndex();
-    if (idx >= kBuffers) return;
-    if (!fences->CpuWaitProgress(buffer_value[idx], kCpuWaitMs)) {
-        EnterStall("a D3D12 back buffer was still in use after 500 ms");
-        return;
-    }
-    if (timer12_pending[idx]) {
-        double ms = 0;
-        if (timer12->Read(idx, &ms)) {
-            sum12 += ms;
-            ++n12;
-        }
-        timer12_pending[idx] = false;
-    }
-    ID3D12GraphicsCommandList* cl = list[idx].Get();
-    HRESULT hr = alloc[idx]->Reset();
-    if (SUCCEEDED(hr)) hr = cl->Reset(alloc[idx].Get(), nullptr);
-    if (FAILED(hr)) return;
-    const D3D12_RESOURCE_BARRIER toCopy =
-        Transition(back[idx].Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
-    cl->ResourceBarrier(1, &toCopy);
-    cl->CopyResource(back[idx].Get(), shared12.Get());
-    const D3D12_RESOURCE_BARRIER toPresent =
-        Transition(back[idx].Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
-    cl->ResourceBarrier(1, &toPresent);
-    if (FAILED(cl->Close())) return;
-    ID3D12CommandList* lists[] = {cl};
-    queue->ExecuteCommandLists(1, lists);
-
-    BOOL fullscreen = FALSE;
-    if (FAILED(self.chain_->GetFullscreenState(&fullscreen, nullptr))) fullscreen = FALSE;
-    const PresentPlan plan = PlanPresent(last_csp_sync, last_csp_flags, tearing, !fullscreen, false, vsync_available);
-    {
-        std::lock_guard<std::mutex> lock(marker_mu);
-        EmitMarkers(pcl.BeforePresent());
-    }
-    const HRESULT presentHr = self.chain_->Present(plan.sync, plan.flags);
-    {
-        std::lock_guard<std::mutex> lock(marker_mu);
-        const std::vector<PclMarker> after = pcl.AfterPresent();
-        if (token && !after.empty()) ++frames_with_markers;
-        EmitMarkers(after);
-    }
-    const uint64_t done = fences->Next();
-    queue->Signal(fences->Shared12(), done);
-    queue->Signal(fences->Progress(), done);
-    fences->last_submitted.store(done);
-    buffer_value[idx] = done;
-    prev_value = done;
-    LOGI("fg: the last frame was presented once more with DLSS-G off before the swap chain change (0x%08lX)",
-         static_cast<unsigned long>(presentHr));
-    if (IsDeviceError(presentHr)) {
-        last_device_error.store(presentHr);
-        Stop(self, StopErrorFor(presentHr), "Present returned a device error");
-        return;
-    }
-    StartFrame();
-}
-
 // Spec 6.3 "Resizing" step 1 and spec 8: runs before ResizeBuffers,
 // SetFullscreenState and ResizeTarget. The camera latch restarts; the capture
 // slots are recreated lazily when the sources change.
@@ -1504,17 +1370,19 @@ void D3D12Presenter::Impl::BeforeChainChange(D3D12Presenter& self) {
     if (coordinator) coordinator->ResetCamera();
     have_prev_camera = false;
     prev_had_inputs = false;
-    if (!sl) return;
+    if (!fg) return;
     state_failure.clear();  // spec 9: retried after the next resize
     failure_retry.Reset();
     const bool wasOn = mode_on;
-    if (wasOn) {
-        SetMode(false);
-        LogMode(false, "swap chain change", false);
-    }
-    if (prev_tagged && token) sl->SetNullTags(*token, kViewport);
+    // AMD's documentation: disable frame generation (which waits for the
+    // interpolation work in flight) and destroy the context before the swap
+    // chain changes. The context is tied to the display size and is created
+    // again with the next frame.
+    fg->DisableAndDestroyContext(self.chain_.Get());
+    mode_on = false;
+    mode_known = false;
+    if (wasOn) LogMode(false, "swap chain change", false);
     prev_tagged = false;
-    if (wasOn) PresentAgain(self);
 }
 
 bool D3D12Presenter::Impl::CreateSharedTexture(UINT w, UINT h, std::string* err) {
@@ -1666,7 +1534,7 @@ HRESULT D3D12Presenter::Impl::Deliver(D3D12Presenter& self, ID3D11DeviceContext*
         last_mvec_h = cap.mvecHeight;
         last_mvec_format = cap.mvecFormat;
     }
-    if (sl) PollHotkey();
+    if (fg) PollHotkey();
     ApplyPendingMultiplier();
     // A frame that is not delivered breaks the history (spec 6.7 reset).
     struct NotDelivered {
@@ -1762,47 +1630,140 @@ HRESULT D3D12Presenter::Impl::Deliver(D3D12Presenter& self, ID3D11DeviceContext*
         Transition(back[idx].Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
     cl->ResourceBarrier(1, &toPresent);
 
-    // M3, spec 7 step 5.4: DLSS-G for this Present; tags and constants for
-    // this frame's token, with the frame's open command list.
+    // M3, spec 7 step 5.4: frame generation for this Present. Prepare (depth,
+    // motion vectors, camera) goes on this frame's command list, and Configure
+    // tells the swap chain whether the Present that follows generates a
+    // frame. AMD's API is not thread safe: the runtime's lock covers both and
+    // the Present.
     bool tagged = false;
     bool fgThisFrame = false;
-    if (sl) {
+    bool steps = false;  // step log for the first few frame generation frames (find a crash site)
+    bool brief = false;  // then two lines per frame for a few hundred frames
+    std::unique_lock<std::mutex> fgLock;
+    if (fg) {
         const FrameDecision dec = Decide(cap);
-        bool tagsSet = false;
-        if (dec.tag) {
-            const sl::Extent extent{0, 0, cap.params.renderW, cap.params.renderH};
-            const sl::Result tagResult =
-                sl->SetTagsForFrame(*token, kViewport, slots->Depth12(cap.slot), slots->Mvec12(cap.slot), extent, cl);
-            tagsSet = tagResult == sl::Result::eOk;
-            tagged = tagsSet && sl->SetConstants(dec.constants, *token, kViewport) == sl::Result::eOk;
-            if (tagged && !logged_first_tags) {
-                logged_first_tags = true;
-                LOGI("fg: first tags and constants set (frame %u)", frame_index);
-            }
+        static std::atomic<int> stepBudget{6};
+        static std::atomic<int> briefBudget{400};
+        if (dec.fg && stepBudget.load() > 0) {
+            stepBudget.fetch_sub(1);
+            steps = true;
+            LOGI("step: fg frame (bridge frame %llu, slot %u): decided on", static_cast<unsigned long long>(frames),
+                 static_cast<unsigned>(cap.slot));
+        } else if (dec.fg && briefBudget.load() > 0) {
+            // After the detailed frames, two lines per frame: the last one
+            // written says whether a crash came before or after Present.
+            briefBudget.fetch_sub(1);
+            brief = true;
+            LOGI("step: frame %llu begin (slot %u)", static_cast<unsigned long long>(frames),
+                 static_cast<unsigned>(cap.slot));
         }
-        // Null tags clear this token's entries (tags set before SetConstants
-        // failed) so that DLSS-G never reads them. They do not release the
-        // slots at once: with frame-based tagging Streamline holds a
-        // reference per tagged frame and recycles only frames older than its
-        // present frame - 2, inside a later tag call, so the last two tagged
-        // frames' slots stay referenced until the next tag call or
-        // slShutdown (review finding SL-5; bounded, accepted).
-        if (!tagged && (prev_tagged || tagsSet) && token) sl->SetNullTags(*token, kViewport);
         std::string reason = dec.reason;
         bool perFrame = dec.perFrame;
+        std::string ffxErr;
+        bool ready = false;
+        bool recreated = false;
+        if (dec.fg) {
+            FfxContextKey key;
+            key.displayW = width;
+            key.displayH = height;
+            key.createFlags = FfxCreateFlagsFor(dec.params, config.fsr_async_compute);
+            last_create_flags = key.createFlags;
+            if (steps) LOGI("step: EnsureContext %ux%u flags 0x%X ...", key.displayW, key.displayH, key.createFlags);
+            if (!fg->HasContext()) RunDetourInventory("before the frame generation context", self.chain_.Get(), config.d3d12_unhook);
+            ready = fg->EnsureContext(device12.Get(), self.chain_.Get(), key, &recreated, &ffxErr);
+            if (steps)
+                LOGI("step: EnsureContext -> ready %d recreated %d%s%s", ready ? 1 : 0, recreated ? 1 : 0,
+                     ffxErr.empty() ? "" : ": ", ffxErr.c_str());
+        }
+        fgLock = std::unique_lock<std::mutex>(fg->Mutex());
+        const uint64_t ffxFrame = fg->NextFrameId();
+        // The multiplier the backend generates for: UsedMultiplier is 2X..4X, the library allows
+        // MaxGeneratedFrames() generated frames (AMD: one).
+        uint32_t framesGen = 1;
+        if (dec.fg && ready) {
+            const unsigned used = UsedMultiplier();
+            framesGen = used >= 2 ? used - 1 : 1;
+            const uint32_t allowed = fg->MaxGeneratedFrames();
+            if (framesGen > allowed) framesGen = allowed;
+            std::string multErr;
+            if (!fg->SetGeneratedFrames(framesGen, &multErr)) {
+                ready = false;
+                ffxErr = multErr;
+            }
+        }
+        if (dec.fg && ready) {
+            FfxFrameParams p = dec.params;
+            if (recreated) p.reset = true;  // a new context has no history
+            if (steps) {
+                LOGI("step: Prepare frame %llu render %ux%u jitter %.4f,%.4f mvscale %.1f,%.1f reset %d near %.3f far %.1f "
+                     "fovY %.4f depth %p mvec %p ...",
+                     static_cast<unsigned long long>(ffxFrame), p.renderW, p.renderH, static_cast<double>(p.jitterX),
+                     static_cast<double>(p.jitterY), static_cast<double>(p.mvScaleX), static_cast<double>(p.mvScaleY),
+                     p.reset ? 1 : 0, static_cast<double>(p.cameraNear), static_cast<double>(p.cameraFar),
+                     static_cast<double>(p.cameraFovY),
+                     static_cast<void*>(dec.synthetic ? synth_depth.Get() : slots->Depth12(cap.slot)),
+                     static_cast<void*>(dec.synthetic ? synth_mvec.Get() : slots->Mvec12(cap.slot)));
+            }
+            ID3D12Resource* depthRes = nullptr;
+            ID3D12Resource* mvecRes = nullptr;
+            if (dec.synthetic) {
+                if (EnsureSyntheticInputs(p.renderW, p.renderH)) {
+                    depthRes = synth_depth.Get();
+                    mvecRes = synth_mvec.Get();
+                }
+            } else {
+                depthRes = slots->Depth12(cap.slot);
+                mvecRes = slots->Mvec12(cap.slot);
+            }
+            tagged = depthRes && mvecRes && fg->Prepare(cl, depthRes, mvecRes, p, ffxFrame, &ffxErr);
+            if (!depthRes || !mvecRes) ffxErr = "no depth / motion vector texture";
+            if (steps) LOGI("step: Prepare -> %d%s%s", tagged ? 1 : 0, ffxErr.empty() ? "" : ": ", ffxErr.c_str());
+            if (tagged && !logged_first_tags) {
+                logged_first_tags = true;
+                LOGI("fg: first frame inputs prepared (frame %u)", frame_index);
+            }
+        }
         if (dec.fg && !tagged) {
-            reason = "Streamline refused the tags or constants";
+            reason = "frame generation refused the frame: " + ffxErr;
             perFrame = true;
+            if (!ffxErr.empty()) {
+                // A failure keeps frame generation off until it is retried
+                // (FgFailureRetry: 5, 10, 20, 40 s, then every 60 s), or the
+                // next toggle or resize.
+                state_failure = ffxErr;
+                const uint64_t retryMs = failure_retry.Failed(true, GetTickCount64());
+                LOGW("fg: %s; frame generation stays off, is retried by itself in %llu s (attempt %u), or at the next "
+                     "resize or toggle",
+                     ffxErr.c_str(), static_cast<unsigned long long>(retryMs / 1000), failure_retry.Attempt());
+            }
         }
-        fgThisFrame = SetMode(dec.fg && tagged);
-        if (dec.fg && tagged && !fgThisFrame) {
-            reason = "slDLSSGSetOptions(eOn) failed";
-            perFrame = false;
+        // Configure every frame while a context exists: the frame id rises
+        // by one per frame, and a frame without inputs presents unchanged.
+        if (fg->HasContext()) {
+            std::string cfgErr;
+            if (steps) LOGI("step: Configure enabled %d frame %llu ...", tagged ? 1 : 0,
+                            static_cast<unsigned long long>(ffxFrame));
+            const bool cfgOk = fg->Configure(self.chain_.Get(), tagged, ffxFrame, &cfgErr);
+            if (steps) LOGI("step: Configure -> %d%s%s", cfgOk ? 1 : 0, cfgErr.empty() ? "" : ": ", cfgErr.c_str());
+            if (cfgOk) {
+                fgThisFrame = tagged;
+            } else {
+                fgThisFrame = false;
+                reason = "frame generation could not be configured: " + cfgErr;
+                perFrame = false;
+                state_failure = cfgErr;
+                failure_retry.Failed(true, GetTickCount64());
+                LOGW("fg: %s; frame generation stays off until it is retried", cfgErr.c_str());
+            }
         }
+        mode_known = true;
+        mode_on = fgThisFrame;
+        mode_frames = framesGen;
         LogMode(fgThisFrame, reason, perFrame, dec.tagPathReason);
         gate_reason = fgThisFrame ? std::string() : reason;
     }
 
+    if (steps) LOGI("step: Close + ExecuteCommandLists ...");
     hr = cl->Close();
     if (FAILED(hr)) {
         LOGE("presenter: command list close failed: 0x%08lX", static_cast<unsigned long>(hr));
@@ -1811,32 +1772,31 @@ HRESULT D3D12Presenter::Impl::Deliver(D3D12Presenter& self, ID3D11DeviceContext*
     ID3D12CommandList* lists[] = {cl};
     queue->ExecuteCommandLists(1, lists);
     timer12_pending[idx] = true;
+    if (steps) LOGI("step: executed");
 
     BOOL fullscreen = FALSE;
     if (FAILED(self.chain_->GetFullscreenState(&fullscreen, nullptr))) fullscreen = FALSE;
-    // Spec 7 step 6, with the VSync rule for DLSS-G.
+    // Spec 7 step 6, with the VSync rule for FSR FG.
     const PresentPlan plan = PlanPresent(cspSync, cspFlags, tearing, !fullscreen, fgThisFrame, vsync_available);
     vsync_note = plan.vsync_unavailable_with_fg;
     if (plan.vsync_unavailable_with_fg && !logged_vsync_fallback) {
         logged_vsync_fallback = true;
-        LOGW("fg: VSync is not available with DLSS-G here (bIsVsyncSupportAvailable is not eTrue); presenting with "
+        LOGW("fg: VSync is not available with FSR FG here (bIsVsyncSupportAvailable is not eTrue); presenting with "
              "sync interval 0 without tearing, DWM keeps the borderless window tear-free (logged once)");
     }
     LogPresentMode(cspSync, cspFlags, plan, fullscreen);
     have_csp_present = true;
     last_csp_sync = cspSync;
     last_csp_flags = cspFlags;
-    if (sl) {
-        std::lock_guard<std::mutex> lock(marker_mu);
-        EmitMarkers(pcl.BeforePresent());
-    }
+    if (steps) LOGI("step: Present sync %u flags 0x%X (fg %d) ...", plan.sync, plan.flags, fgThisFrame ? 1 : 0);
     const HRESULT presentHr = self.chain_->Present(plan.sync, plan.flags);
-    if (sl) {
-        std::lock_guard<std::mutex> lock(marker_mu);
-        const std::vector<PclMarker> after = pcl.AfterPresent();
-        if (token && !after.empty()) ++frames_with_markers;
-        EmitMarkers(after);
-    }
+    if (steps) LOGI("step: Present -> 0x%08lX", static_cast<unsigned long>(presentHr));
+    if (fg && fgLock.owns_lock()) fg->OnPresented(presentHr);
+    if (brief)
+        LOGI("step: frame %llu presented -> 0x%08lX (fg %d)", static_cast<unsigned long long>(frames),
+             static_cast<unsigned long>(presentHr), fgThisFrame ? 1 : 0);
+    if (fgLock.owns_lock()) fgLock.unlock();
+
 
     const uint64_t done = fences->Next();
     queue->Signal(fences->Shared12(), done);
@@ -1851,14 +1811,14 @@ HRESULT D3D12Presenter::Impl::Deliver(D3D12Presenter& self, ID3D11DeviceContext*
     if (tagged && coordinator) coordinator->NoteTagged(cap.slot, done);
     history.delivered = true;
     prev_tagged = tagged;
-    // Spec 6.7 reset: only a frame DLSS-G used gives the next one history;
-    // tags without DLSS-G (tag_without_fg), a toggle, a stall or a resize
-    // leave the next DLSS-G frame with reset.
+    // Spec 6.7 reset: only a frame FSR FG used gives the next one history;
+    // tags without FSR FG (tag_without_fg), a toggle, a stall or a resize
+    // leave the next FSR FG frame with reset.
     prev_had_inputs = tagged && fgThisFrame;
     have_prev_camera = cap.cameraResult == CameraChannel::ReadResult::Ok;
     if (have_prev_camera) prev_camera = cap.camera;
     CountFrame(cap, tagged, fgThisFrame && SUCCEEDED(presentHr));
-    if (sl) PollState(fgThisFrame && SUCCEEDED(presentHr));
+    if (fg) PollState(fgThisFrame && SUCCEEDED(presentHr));
 
     if (FAILED(presentHr)) {
         ++stats_failed;
@@ -1876,11 +1836,8 @@ HRESULT D3D12Presenter::Impl::Deliver(D3D12Presenter& self, ID3D11DeviceContext*
         LOGW("presenter: D3D12 Present(%u, 0x%X) failed: 0x%08lX (logged once; the stats line counts them)",
              plan.sync, plan.flags, static_cast<unsigned long>(presentHr));
     }
-    if (sl) {
-        if (!self.stopped_) StartFrame();  // spec 7 step 7: frame start for N+1
-    } else if (!FAILED(presentHr)) {
-        WaitForLatency();
-    }
+    StartFrame();  // spec 7 step 7: frame start for N+1
+    if (!FAILED(presentHr)) WaitForLatency();
     return presentHr;
 }
 
@@ -1951,19 +1908,7 @@ void D3D12Presenter::SetMaximumFrameLatency(UINT latency) {
 
 bool D3D12Presenter::HasLatencyWaitable() const { return impl_ && impl_->latency_waitable; }
 
-bool D3D12Presenter::UsesStreamline() const { return impl_ && impl_->sl; }
-
-void D3D12Presenter::ShutdownStreamlineOnRelease() {
-    if (impl_) impl_->shutdown_sl = true;
-}
-
-uint32_t D3D12Presenter::FramesWithMarkers() const { return impl_ ? impl_->frames_with_markers : 0; }
-
-uint32_t D3D12Presenter::MarkerProblems() const {
-    if (!impl_) return 0;
-    std::lock_guard<std::mutex> lock(impl_->marker_mu);
-    return impl_->pcl.AbandonedFrames() + impl_->pcl.OutOfOrderCalls();
-}
+bool D3D12Presenter::UsesFrameGeneration() const { return impl_ && impl_->fg; }
 
 NgxEvaluateSink* D3D12Presenter::CaptureSink() const { return impl_ ? impl_->coordinator.get() : nullptr; }
 
@@ -2027,33 +1972,28 @@ void D3D12Presenter::Impl::MaybeLogStats(ID3D11DeviceContext* ctx) {
     if (QueryVramMiB(adapter3.Get(), &vramUsage, &vramBudget, nullptr))
         std::snprintf(vram, sizeof(vram), "%llu/%llu", static_cast<unsigned long long>(vramUsage),
                       static_cast<unsigned long long>(vramBudget));
-    // generated: frames DLSS-G added in this second, the sum of
+    // generated: frames FSR FG added in this second, the sum of
     // numFramesActuallyPresented - 1 over its Presents (n/a until
     // slDLSSGGetState answered once).
     char generated[24] = "n/a";
     if (polled_state)
         std::snprintf(generated, sizeof(generated), "%llu", static_cast<unsigned long long>(stats_generated));
-    uint32_t pclProblems = 0;
-    {
-        std::lock_guard<std::mutex> lock(marker_mu);
-        pclProblems = pcl.AbandonedFrames() + pcl.OutOfOrderCalls();
-    }
     // base: CSP frames; presented: frames the D3D12 chain accepted (occluded
-    // ones included). fg: the DLSS-G mode Streamline has; its off reason is
+    // ones included). fg: the FSR FG mode Streamline has; its off reason is
     // logged when it changes. The M3 fields sit before vram_mib, and so does
-    // fg_mult, the multiplier the DLSS-G options carry (or will carry at the
+    // fg_mult, the multiplier the FSR FG options carry (or will carry at the
     // next eOn); vram_mib: local video memory usage/budget of the render
     // adapter, after them so that parsers of the fields before it keep
     // working. no_evaluate (the diagnostic build of GitHub issue 10, after
     // everything else): the Presents with no DLSS evaluate at all since the
     // previous Present, counted or ignored.
     LOGI("stats: base_fps=%.1f presented_fps=%.1f skipped=%u failed=%u occluded=%u uncopied=%u max_frame_ms=%.1f "
-         "max_present_ms=%.1f bridge_gpu_ms d3d11=%s d3d12=%s fg=%s stalls=%u streamline=%s reflex=%s "
-         "pcl_problems=%u captures=%u camera_fresh=%u tagged=%u fg_frames=%u generated=%s double_evaluates=%u "
+         "max_present_ms=%.1f bridge_gpu_ms d3d11=%s d3d12=%s fg=%s stalls=%u fsr=%s "
+         "captures=%u camera_fresh=%u tagged=%u fg_frames=%u generated=%s double_evaluates=%u "
          "fg_mult=%u vram_mib=%s no_evaluate=%u",
          stats_presents / seconds, stats_delivered / seconds, stats_skipped, stats_failed, stats_occluded,
-         stats_uncopied, max_frame_ms, max_present_ms, a11, a12, mode_on ? "on" : "off", stalls, sl ? "on" : "off",
-         reflex_on ? "on" : "off", pclProblems, stats_captures, stats_camera_fresh, stats_tagged, stats_fg_frames,
+         stats_uncopied, max_frame_ms, max_present_ms, a11, a12, mode_on ? "on" : "off", stalls, fg ? "on" : "off",
+         stats_captures, stats_camera_fresh, stats_tagged, stats_fg_frames,
          generated, stats_double, UsedMultiplier(), vram, stats_no_evaluate);
     // Spec 6.9: the same second for the panel; presented includes the
     // generated frames.
@@ -2086,10 +2026,10 @@ void D3D12Presenter::Impl::EnterStall(const char* reason) {
     stalled = true;
     stall_start = GetTickCount64();
     ++stalls;
-    // Spec 6.4 "Stalled mode": DLSS-G off, on this (the presenting) thread.
+    // Spec 6.4 "Stalled mode": FSR FG off, on this (the presenting) thread.
     prev_had_inputs = false;
     if (mode_on) {
-        SetMode(false);
+        mode_on = false;  // the next delivered frame configures frame generation off
         LogMode(false, "D3D12 stall", false);
     }
     const uint64_t pending = fences->pending_wait.load();
@@ -2169,8 +2109,6 @@ HRESULT D3D12Presenter::Impl::ApplyResize(D3D12Presenter& self, UINT w, UINT h) 
         buffer_value[i] = 0;
         timer12_pending[i] = false;
     }
-    // Spec 6.3 "Resizing" step 3: Streamline tracks the index through this call.
-    if (sl) self.chain_->GetCurrentBackBufferIndex();
     width = w;
     height = h;
     warned_source = false;
@@ -2246,7 +2184,7 @@ HRESULT D3D12Presenter::ResizeTarget(const DXGI_MODE_DESC* params) {
 void D3D12Presenter::Impl::StartDebugStall() {
     if (!debug_fence || debug_thread.joinable()) return;
     queue->Wait(debug_fence.Get(), 1);
-    LOGW("presenter: debug stall: the D3D12 queue now waits %lu ms (ACDLSSG_DEBUG_STALL_MS)",
+    LOGW("presenter: debug stall: the D3D12 queue now waits %lu ms (ACFSRFG_DEBUG_STALL_MS)",
          static_cast<unsigned long>(debug_stall_ms));
     ID3D12Fence* fence = debug_fence.Get();
     const HANDLE cancel = debug_cancel;
@@ -2269,13 +2207,13 @@ void D3D12Presenter::Impl::Shutdown(D3D12Presenter& self) {
         NgxHook::Get().SetSink(nullptr);
         ngx_attached = false;
     }
-    // Spec 6.3 "Final Release" step 1: DLSS-G off and null tags.
-    if (sl && !self.stopped_) {
-        if (mode_on) {
-            SetMode(false);
-            LogMode(false, "the swap chain is released", false);
-        }
-        if (prev_tagged && token) sl->SetNullTags(*token, kViewport);
+    // Final Release step 1: frame generation off and its context destroyed
+    // (AMD's order: disable, destroy the frame generation context, destroy the
+    // swap chain context, then release the swap chain).
+    if (fg && !self.stopped_ && self.chain_) {
+        if (mode_on) LogMode(false, "the swap chain is released", false);
+        mode_on = false;
+        fg->DisableAndDestroyContext(self.chain_.Get());
         prev_tagged = false;
     }
     // Release the debug wait first so that the drain below can finish.
@@ -2322,9 +2260,6 @@ void D3D12Presenter::Impl::Shutdown(D3D12Presenter& self) {
     if (watchdog) watchdog->Stop();
     watchdog.reset();
 
-    // Spec 6.3 "Final Release" step 4: slShutdown after the drain and before
-    // any D3D12/DXGI object is released.
-    if (sl && shutdown_sl) sl->Shutdown();
     PublishReleased();
 
     if (!drained) {
@@ -2344,7 +2279,6 @@ void D3D12Presenter::Impl::Shutdown(D3D12Presenter& self) {
         static_cast<void>(fences.release());
         debug_fence.Detach();
         queue.Detach();
-        device_sl.Detach();
         device12.Detach();
         return;
     }
@@ -2353,7 +2287,12 @@ void D3D12Presenter::Impl::Shutdown(D3D12Presenter& self) {
         alloc[i].Reset();
         back[i].Reset();
     }
+    // AMD: the swap chain context goes before the last release of the chain; XeFG: after it (Intel's order:
+    // release every reference to the chain, then xefgSwapChainDestroy, then xellDestroyContext).
+    const bool destroyAfterRelease = fg && fg->DestroyAfterChainRelease();
+    if (fg && chain_from_ffx && !destroyAfterRelease) fg->DestroySwapChainContext();
     self.chain_.Reset();
+    if (fg && chain_from_ffx && destroyAfterRelease) fg->DestroySwapChainContext();
     timer12.reset();
     coordinator.reset();
     slots.reset();
@@ -2364,7 +2303,6 @@ void D3D12Presenter::Impl::Shutdown(D3D12Presenter& self) {
     queue.Reset();
     factory.Reset();
     factory_native.Reset();
-    device_sl.Reset();
     device12.Reset();
     LOGI("presenter released");
 }

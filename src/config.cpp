@@ -44,6 +44,8 @@ void ParseBool(const std::optional<std::string>& raw, const char* key, bool* out
 
 }  // namespace
 
+const char* FgBackendChoiceName(FgBackendChoice choice) { return choice == FgBackendChoice::XeFg ? "xefg" : "fsr"; }
+
 bool ParseHotkey(const std::string& text, Hotkey* out) {
     if (!out) return false;
     Hotkey result;
@@ -102,8 +104,27 @@ Config ParseConfig(const IniFile& ini) {
     ParseBool(ini.Get(kSection, "camera_negate_side"), "camera_negate_side", &c.camera_negate_side, &c.warnings);
     ParseBool(ini.Get(kSection, "proxy_without_fg"), "proxy_without_fg", &c.proxy_without_fg, &c.warnings);
     ParseBool(ini.Get(kSection, "tag_without_fg"), "tag_without_fg", &c.tag_without_fg, &c.warnings);
-    ParseBool(ini.Get(kSection, "spoof_load_any"), "spoof_load_any", &c.spoof_load_any, &c.warnings);
-    ParseBool(ini.Get(kSection, "mfg_unlocker"), "mfg_unlocker", &c.mfg_unlocker, &c.warnings);
+    ParseBool(ini.Get(kSection, "fsr_flip_mv"), "fsr_flip_mv", &c.fsr_flip_mv, &c.warnings);
+    ParseBool(ini.Get(kSection, "fsr_async_compute"), "fsr_async_compute", &c.fsr_async_compute, &c.warnings);
+    ParseBool(ini.Get(kSection, "ffx_bypass_hooks"), "ffx_bypass_hooks", &c.ffx_bypass_hooks, &c.warnings);
+    ParseBool(ini.Get(kSection, "amdxc_unhook"), "amdxc_unhook", &c.amdxc_unhook, &c.warnings);
+    ParseBool(ini.Get(kSection, "factory_isolate"), "factory_isolate", &c.factory_isolate, &c.warnings);
+    if (const auto raw = ini.Get(kSection, "fg_provider"); raw && !raw->empty() && Lower(*raw) != "auto") {
+        const auto v = ToInt(raw);
+        if (v && *v >= 0 && *v <= 15) {
+            c.fg_provider = static_cast<int>(*v);
+        } else {
+            c.warnings.push_back("fg_provider: invalid value '" + *raw + "' (expected auto or 0..15); using auto");
+        }
+    }
+    if (const auto raw = ini.Get(kSection, "fsr_jitter_sign"); raw && !raw->empty()) {
+        const auto v = ToInt(raw);
+        if (v && (*v == -1 || *v == 1)) {
+            c.fsr_jitter_sign = static_cast<float>(*v);
+        } else {
+            c.warnings.push_back("fsr_jitter_sign: invalid value '" + *raw + "' (expected -1 or 1); using -1");
+        }
+    }
     if (const auto raw = ini.Get(kSection, "fg_vram_headroom_mib"); raw && !raw->empty()) {
         const auto v = ToInt(raw);
         if (Lower(*raw) == "auto") {
@@ -125,6 +146,19 @@ Config ParseConfig(const IniFile& ini) {
             c.warnings.push_back("fg_multiplier: invalid value '" + *raw + "' (expected 2, 3 or 4); using 2");
         }
     }
+    if (const auto raw = ini.Get(kSection, "fg_backend"); raw && !raw->empty()) {
+        const std::string v = Lower(*raw);
+        if (v == "fsr" || v == "amd") {
+            c.fg_backend = FgBackendChoice::Fsr;
+        } else if (v == "xefg" || v == "xess" || v == "intel") {
+            c.fg_backend = FgBackendChoice::XeFg;
+        } else {
+            c.warnings.push_back("fg_backend: invalid value '" + *raw + "' (expected fsr or xefg); using fsr");
+        }
+    }
+    if (const auto raw = ini.Get(kSection, "xefg_dir")) c.xefg_dir = *raw;
+    ParseBool(ini.Get(kSection, "xefg_depth_inverted"), "xefg_depth_inverted", &c.xefg_depth_inverted, &c.warnings);
+    ParseBool(ini.Get(kSection, "xefg_mv_jittered"), "xefg_mv_jittered", &c.xefg_mv_jittered, &c.warnings);
 
     if (const auto raw = ini.Get(kSection, "log_level")) {
         const std::string v = Lower(*raw);
@@ -142,6 +176,15 @@ Config ParseConfig(const IniFile& ini) {
         }
     }
     ParseBool(ini.Get("debug", "triple_diag"), "triple_diag", &c.triple_diag, &c.warnings);
+    ParseBool(ini.Get("debug", "d3d12_unhook"), "d3d12_unhook", &c.d3d12_unhook, &c.warnings);
+    if (const auto raw = ini.Get("debug", "fg_synthetic_inputs"); raw && !raw->empty()) {
+        const auto v = ToInt(raw);
+        if (v && *v >= 0 && *v <= 2) {
+            c.fg_synthetic_inputs = *v;
+        } else {
+            c.warnings.push_back("fg_synthetic_inputs: invalid value '" + *raw + "' (expected 0, 1 or 2); using 0");
+        }
+    }
     ParseBool(ini.Get("experimental", "triple_fg"), "triple_fg", &c.triple_fg, &c.warnings);
     // A repeated key is a trap (a hand-added line above an older default
     // block): say which value won.

@@ -100,7 +100,7 @@ bool NgxIsDriverStoreDlssg(const wchar_t* path);
 // \NGX\models\dlssg\ (NGX's cache of the NVIDIA App's DLSS-G, loaded with
 // the DLSS-FG override); DriverStore, the driver's own nvngx_dlssg.dll
 // (NgxIsDriverStoreDlssg; NVIDIA Smooth Motion loads it); Dll, any other
-// nvngx_dlssg.dll (ac-dlssg\sl's); None otherwise.
+// nvngx_dlssg.dll (ac-fsrfg\sl's); None otherwise.
 enum class NgxDlssgFile { None, Dll, DriverStore, NgxCache };
 NgxDlssgFile NgxClassifyDlssgFile(const wchar_t* path);
 // The DLSS-G version an NGX cache path encodes in its folder

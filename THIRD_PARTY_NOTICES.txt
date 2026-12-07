@@ -1,139 +1,35 @@
-ac-dlssg - third-party notices
+ac-fsrfg - third-party notices
 ==============================
 
-ac-dlssg is licensed under GPL-3.0 with the exceptions in EXCEPTIONS.md. It
-uses or adapts the following third-party material. None of NVIDIA's binaries,
-none of dlssg_for_sm86's files and none of MFG-Unlocker's files are part of
-this repository or of its release zip: the installer downloads them on the
-user's PC from their publishers.
+ac-fsrfg is licensed under GPL-3.0 with the exceptions in EXCEPTIONS.md. It is a derivative of
+ac-dlssg 1.3.0 by flopsy2iqq (GPL-3.0 with the same exceptions), which in turn follows the
+open-shaders Skyrim frame generation design. The original copyright notices stay with the original
+files.
 
 -------------------------------------------------------------------------------
-1. NVIDIA Streamline SDK 2.14.1 (headers, compiled in)
-   https://github.com/NVIDIA-RTX/Streamline
-   The headers in include/ are used at build time under the MIT license below.
-   The runtime DLLs (sl.interposer, sl.common, sl.dlss_g, sl.reflex, sl.pcl,
-   nvngx_dlssg) are downloaded by the installer from NVIDIA's GitHub release
-   and are covered by NVIDIA's own licenses shipped with them
-   (license.txt, bin/x64/nvngx_dlss.license.txt, bin/x64/reflex.license.txt).
-
-Copyright (c) 2023 NVIDIA CORPORATION. All rights reserved
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+1. AMD FidelityFX SDK 2.x (FFX API headers compiled in; DLLs redistributed)
+   https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK
+   The headers in deps/ffx and the two DLLs in ac-fsrfg\amd
+   (amd_fidelityfx_loader_dx12.dll, amd_fidelityfx_framegeneration_dx12.dll) are AMD's, under the MIT
+   license in deps/ffx/LICENSE-AMD-FidelityFX-SDK.md (Copyright (c) Advanced Micro Devices, Inc.).
 
 -------------------------------------------------------------------------------
-2. NVIDIA NVAPI headers (compiled in)
-   https://github.com/NVIDIA/nvapi
-   Used at build time for ac-dlssg.dll, which reads the NVIDIA driver
-   profile, and for ac-dlssg-drs.exe, the installer's driver-profile helper,
-   which changes one setting of it (NVIDIA Smooth Motion for Assetto Corsa).
-   Both load nvapi64.dll from System32 at runtime; NVAPI is not shipped.
-
-SPDX-FileCopyrightText: Copyright (c) 2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-SPDX-License-Identifier: MIT
-
-Permission is hereby granted, free of charge, to any person obtaining a 
-copy of this software and associated documentation files (the "Software"),
-to deal in the Software without restriction, including without limitation
-the rights to use, copy, modify, merge, publish, distribute, sublicense,
-and/or sell copies of the Software, and to permit persons to whom the
-Software is furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
-THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
-FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
+2. ac-dlssg 1.3.0 by flopsy2iqq (the bridge this port is based on)
+   https://github.com/flopsy2iqq/ac-dlssg
+   GPL-3.0 with the open-shaders Modding Exception and Linking Exception (EXCEPTIONS.md).
+   The design (DX11 proxy swap chain, shared textures and fences, NGX hook for depth/motion vectors, CSP
+   camera app, seqlock panel) is theirs. Removed in this port: NVIDIA Streamline, NVAPI, Reflex/PCL,
+   dlssg_for_sm86 and MFG-Unlocker handling, the NVIDIA driver profile helper.
 
 -------------------------------------------------------------------------------
-3. dlss5-bridge by NIGos (adapted code)
-   https://github.com/NIGos/dlss5-bridge
-   The approach for hooking CSP's NGX D3D11 DLSS entry points, the parameter
-   interface declaration technique and the denoiser key list were adapted in
-   src/ngx_hook.cpp and src/ngx_params.h.
-
-MIT License
-
-Copyright (c) 2026 NIGos
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+3. Microsoft DirectX, D3DCompile (system components, not redistributed)
+   The depth-blit shader is compiled by the Windows SDK's fxc, or at start-up by the system's
+   d3dcompiler_47.dll. Direct3D and DXGI are used through the system's own DLLs.
 
 -------------------------------------------------------------------------------
-4. NVIDIA DLSS SDK (parameter names only)
-   https://github.com/NVIDIA/DLSS
-   No DLSS SDK header is included. src/ngx_params.h declares the NGX parameter
-   interface, entry point signatures and parameter key strings independently.
-
--------------------------------------------------------------------------------
-5. dlssg_for_sm86 by sdli1995 (with Coldwood1026's RTX 20 work)
-   https://github.com/sdli1995/dlssg_for_sm86
-   Not included. On RTX 30 GPUs and the RTX 2050 (Ampere SM86), and on RTX 20
-   GPUs (experimental), the installer downloads version.dll and
-   dlssg_sm86.ini of the pinned release 0.3.5 (commit
-   9621db573e07ed54f50c15bbb585ed9a7bdfac28) from the author's repository and
-   checks their hashes. That repository has no LICENSE file; its README says
-   the source is GPLv3, but no source is published. It embeds NVIDIA's
-   nvngx_dlssg.dll, which is not relicensed. Using it on RTX 30 or RTX 20
-   circumvents a technical limitation, which section 4.d of the NVIDIA RTX
-   SDKs License forbids for that license's licensees.
-
--------------------------------------------------------------------------------
-6. MFG-Unlocker by dashdogy
-   https://github.com/dashdogy/MFG-Unlocker
-   Not included. On a PC whose NVIDIA GPUs are all RTX 40, the installer
-   downloads the release asset MFGUnlocker-v1.5.0-hotfix.1.zip of tag
-   v1.5.0-hotfix.1 (release 1.5.0 plus its fix for a video memory leak) from
-   the author's GitHub, checks the zip's size and SHA-256 and the SHA-256 of
-   MFGUnlocker.dll in it, and puts that DLL into <game>\ac-dlssg\mfg as
-   version.dll, where the bridge loads it. Its code is under the MIT license
-   ("Copyright (c) 2026 Michael Robles"); its NOTICE.md says that the Intel
-   XeSS-derived program data it embeds is not covered by that license and
-   stays under Intel's XeSS SDK terms, and the DLL also carries the licenses
-   of Dear ImGui (MIT), MinHook (BSD-2-Clause) and Ultimate ASI Loader (MIT).
-   It is not an NVIDIA project. It patches NVIDIA's sl.dlss_g.dll and
-   nvngx_dlssg.dll in memory to lift NVIDIA's restriction of multi frame
-   generation to RTX 50; that circumvents a technical limitation, which
-   section 4.d of the NVIDIA RTX SDKs License forbids for that license's
-   licensees.
-
--------------------------------------------------------------------------------
-7. Design references (no code copied)
-   open-shaders by alandtse, https://github.com/alandtse/open-shaders
-   Community Shaders, https://github.com/doodlum/skyrim-community-shaders
-   Custom Shaders Patch Lua SDK, https://github.com/ac-custom-shaders-patch/acc-lua-sdk
+4. Intel XeSS / XeSS-FG / XeLL public headers (compiled in; no Intel DLL is redistributed)
+   https://github.com/intel/xess
+   The headers in deps/xess/include are Intel's, under the MIT license in
+   deps/xess/LICENSE-Intel-XeSS-headers-MIT.txt (Copyright (c) 2026 Intel Corporation). libxess_fg.dll and
+   libxell.dll are not part of this package: the optional XeFG backend loads copies that are already in the
+   game process (OptiScaler's) or that the user places next to it.

@@ -1,6 +1,6 @@
 #pragma once
-// The camera record the CSP Lua app (apps/lua/AcDlssg/AcDlssg.lua) writes into
-// the shared section Local\AcDlssg.Camera.v1 once per frame (spec 6.6).
+// The camera record the CSP Lua app (apps/lua/AcFsrfg/AcFsrfg.lua) writes into
+// the shared section Local\AcFsrfg.Camera.v1 once per frame (spec 6.6).
 //
 // The struct mirrors the Lua ffi layout string field by field. LuaJIT lays
 // that string out with natural C alignment, like MSVC does here, so the two

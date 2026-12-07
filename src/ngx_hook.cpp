@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <unordered_map>
@@ -574,7 +575,7 @@ bool HookModuleLocked(HMODULE m, bool isHostExe) {
         if (first) s.foreignHooked.push_back(path);
         LogWrite(first ? LogLevel::Warn : LogLevel::Debug,
                  "ngx: %ls not hooked: %s already jumps to %s, another mod's hook (DLSS 5 Bridge, RenoDX or "
-                 "similar); it is left intact, and ac-dlssg gets no DLSS input through it",
+                 "similar); it is left intact, and ac-fsrfg gets no DLSS input through it",
                  path.c_str(), e.name, ModuleAddressText(dest).c_str());
         return true;
     }
@@ -705,6 +706,219 @@ void CALLBACK OnLdrNotification(ULONG reason, const void* data, void*) {
 // a detour entered with a stray register value is caught here rather than by a
 // fault (adapted from dlss5-bridge, MIT).
 bool Plausible(const void* p) { return reinterpret_cast<uintptr_t>(p) >= 0x10000; }
+
+// A pointer that looks like a live COM object: the object and its vtable are both
+// in readable committed memory. Used before calling through a pointer that came
+// out of an NGX layer's untyped getter.
+bool LooksLikeCom(const void* v) {
+    if (!Plausible(v)) return false;
+    const auto readable = [](const void* a) -> bool {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(a, &mbi, sizeof(mbi))) return false;
+        if (mbi.State != MEM_COMMIT) return false;
+        return (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0;
+    };
+    if (!readable(v)) return false;
+    const void* vt = *static_cast<const void* const*>(v);
+    return Plausible(vt) && readable(vt);
+}
+
+// Reads a D3D11 resource key. NVIDIA's own parameter block answers the typed
+// getter; a replacement NGX layer (OptiScaler and its forks) may answer only the
+// untyped one, or store the value so that the typed getter fails. So: the typed
+// getter first, then the untyped one with a QueryInterface check.
+ID3D11Resource* ReadResource(const NgxParameter* p, const char* key) {
+    ID3D11Resource* r = nullptr;
+    if (p->Get(key, &r) == kNgxSuccess && Plausible(r)) return r;
+    void* v = nullptr;
+    if (p->Get(key, &v) == kNgxSuccess && LooksLikeCom(v)) {
+        ID3D11Resource* q = nullptr;
+        if (SUCCEEDED(static_cast<IUnknown*>(v)->QueryInterface(__uuidof(ID3D11Resource),
+                                                                 reinterpret_cast<void**>(&q))) &&
+            q) {
+            q->Release();  // the parameter block still owns it; only the pointer is kept
+            return q;
+        }
+    }
+    return nullptr;
+}
+
+// A float-valued key through every numeric getter. NVIDIA's parameter block
+// converts between its stored types; a replacement NGX layer (OptiScaler) may
+// answer a getter of the wrong type with Success and a 0 (seen: MV.Scale and the
+// jitter read as 0 through the float getter). So the first NON-ZERO answer
+// wins: float, double, int, unsigned, then the raw 64-bit value read as float or
+// double bits. When every getter answers 0, the value is 0. 'how' (optional)
+// names the getter that decided: f, d, i, u, q (raw bits as float) or Q (as
+// double).
+bool ReadScalar(const NgxParameter* p, const char* key, float* out, char* how = nullptr, float maxAbs = 1e7f) {
+    bool any = false;
+    float first = 0;
+    char firstHow = '?';
+    // Believed only inside a plausible magnitude, so that a wrong-type read of other bits is not taken.
+    const auto usable = [maxAbs](float v) { return std::isfinite(v) && std::fabs(v) >= 1e-6f && std::fabs(v) <= maxAbs; };
+    const auto note = [&](float v, char h) {
+        if (!any) {
+            any = true;
+            first = v;
+            firstHow = h;
+        }
+    };
+    const auto win = [&](float v, char h) {
+        *out = v;
+        if (how) *how = h;
+        return true;
+    };
+    float f = 0;
+    if (p->Get(key, &f) == kNgxSuccess) {
+        if (usable(f)) return win(f, 'f');
+        note(f, 'f');
+    }
+    double d = 0;
+    if (p->Get(key, &d) == kNgxSuccess) {
+        const float v = static_cast<float>(d);
+        if (usable(v)) return win(v, 'd');
+        note(v, 'd');
+    }
+    int i = 0;
+    if (p->Get(key, &i) == kNgxSuccess) {
+        const float v = static_cast<float>(i);
+        if (usable(v)) return win(v, 'i');
+        note(v, 'i');
+    }
+    unsigned int u = 0;
+    if (p->Get(key, &u) == kNgxSuccess) {
+        const float v = static_cast<float>(u);
+        if (usable(v)) return win(v, 'u');
+        note(v, 'u');
+    }
+    unsigned long long q = 0;
+    if (p->Get(key, &q) == kNgxSuccess && q != 0) {
+        // A layer that keeps every value as raw 64-bit bits: a float in the low
+        // half, or a double. Only a plausible magnitude is believed.
+        const auto plausible = [maxAbs](double v) {
+            return std::isfinite(v) && std::fabs(v) >= 1e-6 && std::fabs(v) <= static_cast<double>(maxAbs);
+        };
+        if ((q >> 32) == 0) {
+            const uint32_t lo = static_cast<uint32_t>(q);
+            float v;
+            std::memcpy(&v, &lo, sizeof(v));
+            if (plausible(v)) return win(v, 'q');
+        }
+        double dv;
+        std::memcpy(&dv, &q, sizeof(dv));
+        if (plausible(dv)) return win(static_cast<float>(dv), 'Q');
+    }
+    if (!any) return false;
+    *out = first;
+    if (how) *how = firstHow;
+    return true;
+}
+
+// Which scalar keys ReadInputs found (bit set = read).
+enum : unsigned { kGotJitterX = 1, kGotJitterY = 2, kGotMvScaleX = 4, kGotMvScaleY = 8 };
+
+// The per-evaluate inputs the bridge needs. The render subrect: absent or 0 means
+// "not set" (ngx review F3): NVIDIA's evaluate helper always writes the key, as 0
+// when the app does not use dynamic resolution, and DLSS then takes the
+// create-time input size (DLSS programming guide 3.17). So: a non-zero subrect,
+// else a non-zero Width/Height from this block, else the create's input size
+// (createW/createH, 0 when unknown). Returns the kGot* bits.
+unsigned ReadInputs(const NgxParameter* params, NgxEvaluateInputs& in, uint32_t createW, uint32_t createH) {
+    // Resource pointers are read on every evaluate (CSP ping-pongs its MV
+    // textures, spec 6.5).
+    in.depth = ReadResource(params, ngxkey::kDepth);
+    in.mvec = ReadResource(params, ngxkey::kMotionVectors);
+    unsigned got = 0;
+    // Jitter is a sub-pixel offset: anything beyond a few pixels is not one.
+    if (ReadScalar(params, ngxkey::kJitterOffsetX, &in.jitterX, nullptr, 8.0f)) got |= kGotJitterX;
+    if (ReadScalar(params, ngxkey::kJitterOffsetY, &in.jitterY, nullptr, 8.0f)) got |= kGotJitterY;
+    if (ReadScalar(params, ngxkey::kMvScaleX, &in.mvScaleX)) got |= kGotMvScaleX;
+    if (ReadScalar(params, ngxkey::kMvScaleY, &in.mvScaleY)) got |= kGotMvScaleY;
+    const auto pick = [params](const char* subrectKey, const char* sizeKey, uint32_t createSize) -> uint32_t {
+        unsigned int v = 0;
+        if (params->Get(subrectKey, &v) == kNgxSuccess && v != 0) return v;
+        v = 0;
+        if (params->Get(sizeKey, &v) == kNgxSuccess && v != 0) return v;
+        return createSize;
+    };
+    in.subrectW = pick(ngxkey::kSubrectWidth, ngxkey::kWidth, createW);
+    in.subrectH = pick(ngxkey::kSubrectHeight, ngxkey::kHeight, createH);
+    int reset = 0;
+    if (params->Get(ngxkey::kReset, &reset) == kNgxSuccess) in.reset = reset != 0;
+    return got;
+}
+
+// Diagnostics: which input keys an evaluate block really holds, through each
+// getter (D3D11 resource, D3D12 resource, untyped pointer). Logged for the first
+// few outermost evaluates, before and after the original call, so a log shows
+// whether an NGX replacement layer hides or clears the inputs.
+void ProbeParams(const char* when, const NgxParameter* p, int slot, NgxResult result) {
+    static const char* const kKeys[] = {
+        "Depth",         "MotionVectors", "Color",           "Output",           "TransparencyMask",
+        "ExposureTexture", "DLSSNR.Color", "DLSSNR.Output",  "DLSSNR.Depth",     "DLSSNR.MVec",
+        "DiffuseAlbedo", "NormalRoughness",
+    };
+    char buf[900];
+    int n = std::snprintf(buf, sizeof(buf), "ngx probe %s (slot %d, result 0x%X):", when, slot,
+                          static_cast<unsigned>(result));
+    for (const char* key : kKeys) {
+        ID3D11Resource* a = nullptr;
+        ID3D12Resource* b = nullptr;
+        void* c = nullptr;
+        const bool okA = p->Get(key, &a) == kNgxSuccess;
+        const bool okB = p->Get(key, &b) == kNgxSuccess;
+        const bool okC = p->Get(key, &c) == kNgxSuccess;
+        if (!okA && !okB && !okC) continue;
+        if (n < 0 || n >= static_cast<int>(sizeof(buf)) - 96) break;
+        n += std::snprintf(buf + n, sizeof(buf) - n, " %s{11=%p 12=%p v=%p}", key, okA ? static_cast<void*>(a) : nullptr,
+                           okB ? static_cast<void*>(b) : nullptr, okC ? c : nullptr);
+    }
+    LOGI("%s", buf);
+    char buf2[900];
+    int m = std::snprintf(buf2, sizeof(buf2), "ngx probe %s scalars:", when);
+    const auto addF = [&](const char* key) {
+        float f = 0;
+        char how = '?';
+        if (ReadScalar(p, key, &f, &how) && m > 0 && m < static_cast<int>(sizeof(buf2)) - 48)
+            m += std::snprintf(buf2 + m, sizeof(buf2) - m, " %s=%g(%c)", key, static_cast<double>(f), how);
+    };
+    const auto addU = [&](const char* key) {
+        unsigned int u = 0;
+        if (p->Get(key, &u) == kNgxSuccess && m > 0 && m < static_cast<int>(sizeof(buf2)) - 48)
+            m += std::snprintf(buf2 + m, sizeof(buf2) - m, " %s=%u", key, u);
+    };
+    addF(ngxkey::kJitterOffsetX);
+    addF(ngxkey::kJitterOffsetY);
+    addF(ngxkey::kMvScaleX);
+    addF(ngxkey::kMvScaleY);
+    // Every getter's raw answer for two of them (type decode), '-' when it fails.
+    for (const char* key : {ngxkey::kJitterOffsetX, ngxkey::kMvScaleX}) {
+        float f = 0;
+        double d = 0;
+        int i = 0;
+        unsigned int u = 0;
+        unsigned long long q = 0;
+        const bool okf = p->Get(key, &f) == kNgxSuccess;
+        const bool okd = p->Get(key, &d) == kNgxSuccess;
+        const bool oki = p->Get(key, &i) == kNgxSuccess;
+        const bool oku = p->Get(key, &u) == kNgxSuccess;
+        const bool okq = p->Get(key, &q) == kNgxSuccess;
+        if (m > 0 && m < static_cast<int>(sizeof(buf2)) - 200)
+            m += std::snprintf(buf2 + m, sizeof(buf2) - m, " | %s raw f=%s%g d=%s%g i=%s%d u=%s%u q=%s0x%llX", key,
+                               okf ? "" : "-", okf ? static_cast<double>(f) : 0.0, okd ? "" : "-", okd ? d : 0.0,
+                               oki ? "" : "-", oki ? i : 0, oku ? "" : "-", oku ? u : 0u, okq ? "" : "-",
+                               okq ? q : 0ull);
+    }
+    addU(ngxkey::kWidth);
+    addU(ngxkey::kHeight);
+    addU(ngxkey::kOutWidth);
+    addU(ngxkey::kOutHeight);
+    addU(ngxkey::kCreateFlags);
+    addU(ngxkey::kSubrectWidth);
+    addU(ngxkey::kSubrectHeight);
+    LOGI("%s", buf2);
+}
 
 // Diagnostics (GitHub issue 10): the first outermost CreateFeature or
 // EvaluateFeature, after the original returned: who called it, on which
@@ -925,6 +1139,17 @@ NgxResult NgxHook::DispatchCreate(int slot, ID3D11DeviceContext* ctx, uint32_t f
             info.createFlags = static_cast<uint32_t>(flags);
         info.hasDenoiserKeys = denoiser;
         const bool supersampling = (featureId == kNgxFeatureSuperSampling) && !denoiser;
+        {
+            // The first few creates, so a log shows what the game asked NGX for.
+            static std::atomic<int> createLeft{10};
+            if (createLeft.fetch_sub(1) > 0) {
+                const char* hint = DenoiserScalarKeyIn(params);
+                LOGI("ngx: create slot %d feature %u in %ux%u out %ux%u flags 0x%X denoiser key %s, scalar %s -> %s",
+                     slot, featureId, info.width, info.height, info.outWidth, info.outHeight, info.createFlags,
+                     denoiserKey ? denoiserKey : "-", hint ? hint : "-",
+                     supersampling ? "counted as SuperSampling" : "not counted");
+            }
+        }
 
         {
             ExclusiveLock rec(&s.recLock);
@@ -946,10 +1171,37 @@ NgxResult NgxHook::DispatchEvaluate(int slot, bool isC, ID3D11DeviceContext* ctx
     const bool neverCount = s.layers[slot].neverCount;
     const bool tracing = g_trace_frames.load() > 0;
     if (tracing) LOGT_ONCE_N(40, "trace: ngx evaluate enter slot %d nest %d", slot, t_nest + 1);
+    // The inputs as CSP set them, read before the original runs: an NGX
+    // replacement layer (OptiScaler) is free to rewrite or clear its parameter
+    // block while it evaluates, and the post-call reads below would then see
+    // nothing.
+    NgxEvaluateInputs pre;
+    bool havePre = false, probing = false;
+    unsigned preGot = 0;
+    const char* preDenoiserKey = nullptr;
+    if (!neverCount && t_nest == 0 && Plausible(params)) {
+        try {
+            preGot = ReadInputs(params, pre, 0, 0);
+            havePre = true;
+            if (!pre.depth) preDenoiserKey = DenoiserKeyIn(params);
+            static std::atomic<int> probeLeft{3};
+            if (probeLeft.fetch_sub(1) > 0) {
+                probing = true;
+                ProbeParams("before", params, slot, kNgxSuccess);
+            }
+        } catch (...) {
+        }
+    }
     ++t_nest;
     NgxResult r = orig(ctx, handle, params, callback);
     const int nest = t_nest;
     --t_nest;
+    if (probing && nest == 1 && Plausible(params)) {
+        try {
+            ProbeParams("after", params, slot, r);
+        } catch (...) {
+        }
+    }
     if (tracing)
         LOGT_ONCE_N(40, "trace: ngx evaluate exit slot %d nest %d result 0x%X", slot, nest, static_cast<unsigned>(r));
     if (nest != 1) return r;  // nested: touch nothing (spec 6.5)
@@ -1017,11 +1269,10 @@ NgxResult NgxHook::DispatchEvaluate(int slot, bool isC, ID3D11DeviceContext* ctx
         } else {
             // Unobserved create: count only if Depth, MotionVectors and the create
             // flags are all present in this evaluate block (spec 6.5).
-            ID3D11Resource* d = nullptr;
-            ID3D11Resource* m = nullptr;
+            ID3D11Resource* d = ReadResource(params, ngxkey::kDepth);
+            ID3D11Resource* m = ReadResource(params, ngxkey::kMotionVectors);
             int flags = 0;
-            if (params->Get(ngxkey::kDepth, &d) != kNgxSuccess ||
-                params->Get(ngxkey::kMotionVectors, &m) != kNgxSuccess ||
+            if ((!d && !pre.depth) || (!m && !pre.mvec) ||
                 params->Get(ngxkey::kCreateFlags, &flags) != kNgxSuccess)
                 return r;
             // A denoiser's block (DLSS NR / RR) never counts, whatever else it
@@ -1030,32 +1281,55 @@ NgxResult NgxHook::DispatchEvaluate(int slot, bool isC, ID3D11DeviceContext* ctx
             in.createFlags = static_cast<uint32_t>(flags);
         }
 
-        // Resource pointers are read on every evaluate (CSP ping-pongs its MV
-        // textures, spec 6.5).
-        ID3D11Resource* depth = nullptr;
-        ID3D11Resource* mvec = nullptr;
-        if (params->Get(ngxkey::kDepth, &depth) == kNgxSuccess) in.depth = depth;
-        if (params->Get(ngxkey::kMotionVectors, &mvec) == kNgxSuccess) in.mvec = mvec;
-        params->Get(ngxkey::kJitterOffsetX, &in.jitterX);
-        params->Get(ngxkey::kJitterOffsetY, &in.jitterY);
-        params->Get(ngxkey::kMvScaleX, &in.mvScaleX);
-        params->Get(ngxkey::kMvScaleY, &in.mvScaleY);
-        // The render subrect. Absent or 0 means "not set" (ngx review F3): NVIDIA's
-        // evaluate helper always writes the key, as 0 when the app does not use
-        // dynamic resolution, and DLSS then takes the create-time input size
-        // (DLSS programming guide 3.17). So: a non-zero subrect, else a non-zero
-        // Width/Height from this block, else the observed create's input size.
-        auto pick = [params](const char* subrectKey, const char* sizeKey, uint32_t createSize) -> uint32_t {
-            unsigned int v = 0;
-            if (params->Get(subrectKey, &v) == kNgxSuccess && v != 0) return v;
-            v = 0;
-            if (params->Get(sizeKey, &v) == kNgxSuccess && v != 0) return v;
-            return createSize;
-        };
-        in.subrectW = pick(ngxkey::kSubrectWidth, ngxkey::kWidth, recWidth);
-        in.subrectH = pick(ngxkey::kSubrectHeight, ngxkey::kHeight, recHeight);
-        int reset = 0;
-        if (params->Get(ngxkey::kReset, &reset) == kNgxSuccess) in.reset = reset != 0;
+        const unsigned postGot = ReadInputs(params, in, recWidth, recHeight);
+        if (havePre) {
+            if (!in.depth && pre.depth) {
+                // The original cleared or hid its inputs: use CSP's, as read
+                // before the call.
+                in.depth = pre.depth;
+                if (!in.mvec) in.mvec = pre.mvec;
+                in.jitterX = pre.jitterX;
+                in.jitterY = pre.jitterY;
+                in.mvScaleX = pre.mvScaleX;
+                in.mvScaleY = pre.mvScaleY;
+                if (pre.subrectW) in.subrectW = pre.subrectW;
+                if (pre.subrectH) in.subrectH = pre.subrectH;
+                in.reset = pre.reset;
+                static LONG saidPre = 0;
+                if (InterlockedCompareExchange(&saidPre, 1, 0) == 0)
+                    LOGW("ngx: Depth is readable only before the NGX evaluate runs; using the inputs read before it");
+            } else if (!in.mvec && pre.mvec) {
+                in.mvec = pre.mvec;
+            }
+            // A scalar the original left unreadable keeps the value CSP set.
+            const auto keep = [&](unsigned bit, float& dst, float src, const char* name) {
+                if (!(postGot & bit) && (preGot & bit)) {
+                    dst = src;
+                    static LONG saidKeep = 0;
+                    if (InterlockedCompareExchange(&saidKeep, 1, 0) == 0)
+                        LOGW("ngx: %s is readable only before the NGX evaluate runs; using the value read before it", name);
+                }
+            };
+            keep(kGotJitterX, in.jitterX, pre.jitterX, ngxkey::kJitterOffsetX);
+            keep(kGotJitterY, in.jitterY, pre.jitterY, ngxkey::kJitterOffsetY);
+            keep(kGotMvScaleX, in.mvScaleX, pre.mvScaleX, ngxkey::kMvScaleX);
+            keep(kGotMvScaleY, in.mvScaleY, pre.mvScaleY, ngxkey::kMvScaleY);
+        }
+        if (!in.depth) {
+            // No Depth at all. A feature the create showed as SuperSampling that
+            // evaluates with the NR inputs (DLSSNR.Depth, .MVec) is CSP's neural
+            // rendering pass, not the upscaler: it is forwarded, not counted.
+            const char* nrKey = preDenoiserKey ? preDenoiserKey : DenoiserKeyIn(params);
+            if (nrKey) {
+                static LONG saidNr = 0;
+                if (InterlockedCompareExchange(&saidNr, 1, 0) == 0)
+                    LOGW("ngx: an evaluate has no Depth but carries the NR input %s; treated as neural rendering, "
+                         "not counted",
+                         nrKey);
+                reportUncounted(false);
+                return r;
+            }
+        }
 
         LOGT_ONCE_N(12, "trace: ngx counted evaluate: sink call");
         CallSink([&](NgxEvaluateSink* sink) { sink->OnEvaluate(in); });

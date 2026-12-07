@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <cwchar>
 #include <iterator>
 #include <mutex>
@@ -20,11 +21,11 @@
 #include "gpu_info.h"
 #include "internal_call.h"
 #include "log.h"
-#include "mfg_loader.h"
-#include "nvpresent.h"
 #include "panel_status.h"
 #include "proxy_swapchain.h"
-#include "streamline_runtime.h"
+#include "fg_backend.h"
+#include "ffx_runtime.h"
+#include "xefg_runtime.h"
 #include "triple_diag.h"
 #include "vtable_patch.h"
 
@@ -32,8 +33,6 @@ using Microsoft::WRL::ComPtr;
 
 namespace acdb {
 namespace {
-
-constexpr uint32_t kNvidiaVendorId = 0x10DE;
 
 using PFN_CreateSwapChain = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*,
                                                         IDXGISwapChain**);
@@ -64,6 +63,9 @@ std::atomic<void**> g_hooked_vtable{nullptr};
 // window and device, then with what they returned. Internal calls are not
 // counted.
 constexpr int kDiagOtherCalls = 4;
+// XeFG could not start in this session: every later chain takes AMD FSR (no retry loop at every resize).
+std::atomic<bool> g_xefg_failed{false};
+
 std::atomic<int> g_diag_calls{0};
 std::atomic<int> g_diag_other_calls{0};
 
@@ -170,47 +172,21 @@ RenderAdapter AdapterOf(ID3D11Device* device) {
     return a;
 }
 
-// ACDLSSG_DEBUG_HAGS (see the header).
-void ApplyDebugHags(const LUID& luid, AdapterHags* kmt) {
-    wchar_t value[32] = {};
-    const DWORD n = GetEnvironmentVariableW(kDebugHagsEnv, value, static_cast<DWORD>(std::size(value)));
-    if (n == 0) return;
-    const std::string text = n < std::size(value) ? ToUtf8(value) : std::string("(too long)");
-    if (text == "off") {
-        *kmt = AdapterHags();
-        kmt->state = HagsState::Off;
-        LOGW("ACDLSSG_DEBUG_HAGS=off: HAGS of LUID %s is taken as off instead of D3DKMT's answer (test hook)",
-             LuidText(luid).c_str());
-    } else if (text == "fail") {
-        *kmt = AdapterHags();
-        kmt->reason = "ACDLSSG_DEBUG_HAGS=fail";
-        LOGW("ACDLSSG_DEBUG_HAGS=fail: the D3DKMT query for LUID %s counts as failed (test hook)",
-             LuidText(luid).c_str());
-    } else {
-        LOGW("ACDLSSG_DEBUG_HAGS=%s is not \"off\" or \"fail\"; ignored", text.c_str());
-    }
-}
-
-// HAGS of the render adapter, logged with the adapter for every main-window
-// swap chain.
-HagsDecision RenderAdapterHags(const RenderAdapter& adapter, bool registryOn) {
-    AdapterHags kmt;
+// Hardware-accelerated GPU scheduling, from the registry, logged with the
+// render adapter for every main-window swap chain. AMD's frame pacing is tuned
+// for it on Windows 11 but does not need it, so it never refuses a chain.
+void LogRenderAdapter(const RenderAdapter& adapter, bool hagsRegistryOn) {
     if (adapter.known) {
-        kmt = QueryAdapterKmt(adapter.luid).hags;
-        ApplyDebugHags(adapter.luid, &kmt);
+        LOGI("render adapter: %s, vendor 0x%04X device 0x%04X, LUID %s; HAGS %s (registry HwSchMode)",
+             adapter.description.c_str(), adapter.vendor_id, adapter.device_id, LuidText(adapter.luid).c_str(),
+             hagsRegistryOn ? "on" : "off");
     } else {
-        kmt.reason = "the adapter of CSP's device is unknown (" + adapter.error + ")";
+        LOGI("render adapter: unknown (%s); HAGS %s (registry HwSchMode)", adapter.error.c_str(),
+             hagsRegistryOn ? "on" : "off");
     }
-    const HagsDecision hags = DecideHags(adapter.luid, kmt, registryOn);
-    if (adapter.known) {
-        LOGI("render adapter: %s, vendor 0x%04X device 0x%04X, LUID %s; HAGS %s (%s)", adapter.description.c_str(),
-             adapter.vendor_id, adapter.device_id, LuidText(adapter.luid).c_str(), hags.on ? "on" : "off",
-             hags.source.c_str());
-    } else {
-        LOGI("render adapter: unknown (%s); HAGS %s (%s)", adapter.error.c_str(), hags.on ? "on" : "off",
-             hags.source.c_str());
-    }
-    return hags;
+    if (!hagsRegistryOn)
+        LOGW("HAGS is off: AMD's frame pacing works best with Hardware-accelerated GPU scheduling on (Windows 11, "
+             "Settings > System > Display > Graphics > Default graphics settings); frame generation runs without it");
 }
 
 // Spec 6.9: the game's main window passes through; the panel shows why.
@@ -219,38 +195,18 @@ void PublishPassThrough(const std::string& reason, const RenderAdapter& adapter)
         s.bridgeState = kPanelPassThrough;
         s.fgOn = 0;
         s.fgPaused = 0;
-        s.rtx30 = adapter.known ? PanelSpoofGpu(SpoofGpuOf(adapter.vendor_id, adapter.device_id, adapter.description))
-                                : static_cast<uint32_t>(kPanelSpoofGpuNone);
-        s.rtx40 = adapter.known && ArchFromIds(adapter.vendor_id, adapter.device_id) == GpuArch::Ada ? 1u : 0u;
+        s.rtx30 = 0;  // NVIDIA-only fields of the panel layout, unused here
+        s.rtx40 = 0;
         CopyText(s.gpuName, adapter.known ? adapter.description : std::string());
         CopyText(s.reason, reason);
         CopyText(s.stateReason, reason);
     });
 }
 
-// NVIDIA Smooth Motion in the process (GitHub issue 10), logged once each:
-// whether NvPresent64.dll is loaded at the first swap chain, and its own
-// swap chain on its hidden window.
-std::atomic<bool> g_logged_first_chain{false};
-std::atomic<bool> g_logged_nvpresent_window{false};
-
-void NoteSmoothMotion(HWND hwnd) {
-    try {
-        if (!g_logged_first_chain.exchange(true))
-            LOGI("smooth motion: %s at the first swap chain", NvPresentLoadedText().c_str());
-        if (IsNvPresentWindow(hwnd) && !g_logged_nvpresent_window.exchange(true))
-            LOGW("smooth motion: NvPresent64.dll creates a swap chain on its own window %p (class "
-                 "InvisibleWindowClassNvPresent): NVIDIA Smooth Motion is active in this process",
-                 static_cast<void*>(hwnd));
-    } catch (...) {
-    }
-}
-
 // Decides, and on "proxy" creates the ProxySwapChain. False means the caller
 // passes through. Exceptions propagate to the hook, which also passes through.
-// nvPresentCaller: NvPresentInCallStack() in the hook (compat rule 0).
 bool TryProxy(IDXGIFactory2* self, IUnknown* device, HWND hwnd, const DXGI_SWAP_CHAIN_DESC1& requested,
-              const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreenDesc, bool nvPresentCaller, IDXGISwapChain1** out) {
+              const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreenDesc, IDXGISwapChain1** out) {
     ProxyDecisionInputs in;
     in.internal_call = IsInternalCall();
     ComPtr<ID3D11Device> device11;
@@ -269,28 +225,21 @@ bool TryProxy(IDXGIFactory2* self, IUnknown* device, HWND hwnd, const DXGI_SWAP_
     std::string adapterReason;
     RenderAdapter adapter;
     if (in.is_main_window) {
-        // CSP's own adapter must be NVIDIA; its HAGS state decides rule 10,
-        // with the registry value read at bootstrap only as the fallback when
-        // D3DKMT cannot answer.
+        // CSP's own adapter: any GPU that runs D3D12 works with AMD's frame
+        // generation; the registry's HAGS state is logged only.
         adapter = AdapterOf(device11.Get());
         adapterReason = RenderAdapterRefusal(adapter);
-        in.nvidia_adapter = adapterReason.empty();
-        const HagsDecision hags = RenderAdapterHags(adapter, bs.compat.hags_on);
-        if (adapter.known) {
-            const std::string mfgNote = MfgRenderAdapterNote(
-                bs.mfg_loaded, ArchFromIds(adapter.vendor_id, adapter.device_id) == GpuArch::Ada, adapter.description);
-            if (!mfgNote.empty()) LOGW("mfg-unlocker: %s", mfgNote.c_str());
-        }
+        in.adapter_ok = adapterReason.empty();
+        LogRenderAdapter(adapter, bs.compat.hags_on);
         // Files come from the bootstrap; add-ons may have loaded since.
         CompatInputs ci = bs.compat;
         ci.dlss5_bridge_file = LoadedDlss5BridgeFile();
         ci.dlss5_bridge_loaded = !ci.dlss5_bridge_file.empty();
         ci.renodx_dlss5_loaded = GetModuleHandleW(L"renodx-dlss5.addon64") != nullptr;
-        ci.nvpresent_caller = nvPresentCaller;
-        compat = EvaluateChainCompat(ci, hags, desc.Width, desc.Height);
+        compat = EvaluateCompat(ci, desc.Width, desc.Height);
         in.compat_ok = compat.ok;
     }
-    in.streamline_shut_down = StreamlineRuntime::Get().IsShutDown();
+    in.runtime_shut_down = bs.backend ? bs.backend->IsShutDown() : FfxRuntime::Get().IsShutDown();
 
     const bool proxy = ShouldProxy(in);
     const std::string reason = proxy ? std::string() : PassThroughReason(in, bs.reason, adapterReason, compat.reason);
@@ -304,22 +253,6 @@ bool TryProxy(IDXGIFactory2* self, IUnknown* device, HWND hwnd, const DXGI_SWAP_
              fullscreenDesc ? "fullscreen desc" : "no fullscreen desc", proxy ? "proxy" : "pass-through: ",
              reason.c_str());
     if (!proxy) {
-        if (in.is_main_window && nvPresentCaller) {
-            // The fix follows the driver profile (review finding B-10): the
-            // window's reason, and in its install.bat case the steps by hand.
-            const CompatInputs& sm = bs.compat;
-            const std::string byHand =
-                SmoothMotionFixOf(sm) == SmoothMotionFix::InstallBat
-                    ? "; by hand: in NVIDIA Profile Inspector, open the \"" +
-                          (sm.sm_profile.empty() ? std::string("Assetto Corsa") : sm.sm_profile) +
-                          "\" profile, set \"Smooth Motion - Enabled APIs\" (0xB0CC0875) to 5 (its DX11 bit, 2, "
-                          "cleared), apply and restart the game"
-                    : std::string();
-            LOGW("smooth motion: NvPresent64.dll (NVIDIA Smooth Motion, the driver's own frame generation) creates "
-                 "the game window's swap chain; DLSS-G cannot run on top of it, so the bridge passes the game "
-                 "through. Fix: %s%s",
-                 SmoothMotionRefusal(sm).c_str(), byHand.c_str());
-        }
         if (in.is_main_window) PublishPassThrough(reason, adapter);
         return false;
     }
@@ -330,15 +263,14 @@ bool TryProxy(IDXGIFactory2* self, IUnknown* device, HWND hwnd, const DXGI_SWAP_
     {
         // Everything the proxy creates (D3D12 device, chains) must not re-enter our hooks.
         InternalCallScope internal;
-        // bootstrap_possible implies streamline_ok, so production always takes the Streamline path.
-        StreamlineRuntime* streamline = bs.streamline_ok ? &StreamlineRuntime::Get() : nullptr;
+        // bootstrap_possible implies a backend: AMD FSR, or Intel XeFG when ac-fsrfg.ini asks for it and its
+        // libraries were found. After an XeFG failure in this session it is FSR again.
+        FgBackend* backend = bs.backend;
+        if (g_xefg_failed.load() && bs.ffx_ok) backend = &FfxRuntime::Get();
         // M3: CSP's DLSS evaluates reach the presenter through NgxHook; the
         // camera is the process-wide channel the bootstrap created.
         PresenterEnvironment env;
         env.install_ngx_hook = true;
-        env.spoof_loaded = bs.spoof_loaded;
-        env.spoof_panel = bs.spoof_panel;
-        env.mfg_loaded = bs.mfg_loaded;
         env.allow_stretching = bs.compat.allow_stretching.value_or(0) == 1;
         env.triple_diag = TripleDiagActive(bs.config.triple_diag, bs.compat.camera_mode);
         env.triple_fg = TripleFgActive(bs.config.triple_fg, bs.config.triple_diag, bs.compat.camera_mode);
@@ -348,8 +280,22 @@ bool TryProxy(IDXGIFactory2* self, IUnknown* device, HWND hwnd, const DXGI_SWAP_
             if (PanelControlChannel::Get().Ready()) env.control = &PanelControlChannel::Get();
         }
         env.config_path = bs.config_path;
-        hr = ProxySwapChain::Create(self, device11.Get(), hwnd, desc, fullscreenDesc, bs.config, streamline,
+        hr = ProxySwapChain::Create(self, device11.Get(), hwnd, desc, fullscreenDesc, bs.config, backend,
                                     created.GetAddressOf(), &error, env);
+        if ((FAILED(hr) || !created) && backend && backend != &FfxRuntime::Get() && bs.ffx_ok) {
+            // XeFG did not start (the XeLL or XeFG context, the swap chain): AMD FSR takes over.
+            const std::string why = error.empty() ? std::string("no details") : error;
+            LOGW("%s could not start (%s); falling back to AMD FSR for this session", backend->DisplayName(),
+                 why.c_str());
+            g_xefg_failed.store(true);
+            const std::string note = std::string(backend->DisplayName()) + " could not start (" + why +
+                                     "): using AMD FSR";
+            PanelStatusChannel::Get().Update([&](StatusLayout& st) { CopyText(st.backendNote, note); });
+            created.Reset();
+            error.clear();
+            hr = ProxySwapChain::Create(self, device11.Get(), hwnd, desc, fullscreenDesc, bs.config,
+                                        &FfxRuntime::Get(), created.GetAddressOf(), &error, env);
+        }
     }
     if (FAILED(hr) || !created) {
         LOGE("proxy swap chain creation failed (0x%08lX): %s; passing through", static_cast<unsigned long>(hr),
@@ -379,7 +325,6 @@ HRESULT STDMETHODCALLTYPE HookCreateSwapChain(IDXGIFactory* self, IUnknown* devi
     const HWND hwnd = desc ? desc->OutputWindow : nullptr;
     DiagCall diag;  // diagnostics (GitHub issue 10)
     if (external) {
-        NoteSmoothMotion(hwnd);
         const bool mainWindow = IsMainGameWindow(hwnd);
         diag = CountDiagCall(mainWindow);
         DiagDescribeCall("CreateSwapChain (legacy)", diag, mainWindow, _ReturnAddress(), hwnd, device);
@@ -402,13 +347,8 @@ HRESULT STDMETHODCALLTYPE HookCreateSwapChainForHwnd(IDXGIFactory2* self, IUnkno
     if (!original) return DXGI_ERROR_INVALID_CALL;
     const bool external = !IsInternalCall();
     DiagCall diag;  // diagnostics (GitHub issue 10)
-    // NVIDIA Smooth Motion creates the game's swap chain (GitHub issue 10):
-    // looked for here, the fewest frames away from its call.
-    bool nvPresentCaller = false;
     if (external) {
-        NoteSmoothMotion(hwnd);
         const bool mainWindow = IsMainGameWindow(hwnd);
-        nvPresentCaller = mainWindow && NvPresentInCallStack();
         diag = CountDiagCall(mainWindow);
         DiagDescribeCall("CreateSwapChainForHwnd", diag, mainWindow, _ReturnAddress(), hwnd, device);
     }
@@ -416,7 +356,7 @@ HRESULT STDMETHODCALLTYPE HookCreateSwapChainForHwnd(IDXGIFactory2* self, IUnkno
     if (external && self && desc && hwnd && swapChain) {
         try {
             IDXGISwapChain1* proxy = nullptr;
-            if (TryProxy(self, device, hwnd, *desc, fullscreenDesc, nvPresentCaller, &proxy)) {
+            if (TryProxy(self, device, hwnd, *desc, fullscreenDesc, &proxy)) {
                 *swapChain = proxy;
                 DiagDescribeResult("CreateSwapChainForHwnd", diag, S_OK, "the proxy", proxy);
                 return S_OK;
@@ -454,6 +394,68 @@ HRESULT STDMETHODCALLTYPE HookCreateSwapChainForComposition(IDXGIFactory2* self,
     return original(self, device, desc, restrictToOutput, swapChain);
 }
 
+// Pass-through twins of the four hooks. Another mod (OptiScaler) puts a Microsoft Detours inline patch on the
+// code of the hook functions it finds in the vtable, so every call through the slots reaches that mod first,
+// including the calls AMD's SDK makes for this mod's own swap chain. While this mod creates that chain the
+// slots point to these twins, whose code nobody patched, and they call the system's functions directly. The
+// bodies differ on purpose (separate counters) so that the linker cannot fold them into the hooks above.
+std::atomic<int> g_clean_calls[4] = {};
+
+HRESULT STDMETHODCALLTYPE CleanCreateSwapChain(IDXGIFactory* self, IUnknown* device, DXGI_SWAP_CHAIN_DESC* desc,
+                                               IDXGISwapChain** swapChain) noexcept {
+    g_clean_calls[0].fetch_add(1);
+    const auto original = g_orig_create.load();
+    return original ? original(self, device, desc, swapChain) : DXGI_ERROR_INVALID_CALL;
+}
+
+HRESULT STDMETHODCALLTYPE CleanCreateSwapChainForHwnd(IDXGIFactory2* self, IUnknown* device, HWND hwnd,
+                                                      const DXGI_SWAP_CHAIN_DESC1* desc,
+                                                      const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreenDesc,
+                                                      IDXGIOutput* restrictToOutput, IDXGISwapChain1** swapChain) noexcept {
+    g_clean_calls[1].fetch_add(1);
+    const auto original = g_orig_hwnd.load();
+    return original ? original(self, device, hwnd, desc, fullscreenDesc, restrictToOutput, swapChain)
+                    : DXGI_ERROR_INVALID_CALL;
+}
+
+HRESULT STDMETHODCALLTYPE CleanCreateSwapChainForCoreWindow(IDXGIFactory2* self, IUnknown* device, IUnknown* window,
+                                                            const DXGI_SWAP_CHAIN_DESC1* desc,
+                                                            IDXGIOutput* restrictToOutput,
+                                                            IDXGISwapChain1** swapChain) noexcept {
+    g_clean_calls[2].fetch_add(1);
+    const auto original = g_orig_core.load();
+    return original ? original(self, device, window, desc, restrictToOutput, swapChain) : DXGI_ERROR_INVALID_CALL;
+}
+
+HRESULT STDMETHODCALLTYPE CleanCreateSwapChainForComposition(IDXGIFactory2* self, IUnknown* device,
+                                                             const DXGI_SWAP_CHAIN_DESC1* desc,
+                                                             IDXGIOutput* restrictToOutput,
+                                                             IDXGISwapChain1** swapChain) noexcept {
+    g_clean_calls[3].fetch_add(1);
+    const auto original = g_orig_comp.load();
+    return original ? original(self, device, desc, restrictToOutput, swapChain) : DXGI_ERROR_INVALID_CALL;
+}
+
+// Where an inline jump at the start of fn goes (outside its own module), or "" when there is none.
+std::string InlineJumpTargetText(const void* fn) {
+    const unsigned char* p = static_cast<const unsigned char*>(fn);
+    if (!p || IsBadReadPtr(p, 16)) return {};
+    const void* target = nullptr;
+    if (p[0] == 0xE9) {
+        int32_t rel;
+        std::memcpy(&rel, p + 1, 4);
+        target = p + 5 + rel;
+    } else if (p[0] == 0xFF && p[1] == 0x25) {
+        int32_t rel;
+        std::memcpy(&rel, p + 2, 4);
+        const void* const* slot = reinterpret_cast<const void* const*>(p + 6 + rel);
+        if (!IsBadReadPtr(slot, 8)) target = *slot;
+    } else if (p[0] == 0x48 && p[1] == 0xB8 && p[10] == 0xFF && p[11] == 0xE0) {
+        std::memcpy(&target, p + 2, 8);
+    }
+    return target ? ModuleAddressText(target) : std::string();
+}
+
 void** VtableOf(IUnknown* object) { return *reinterpret_cast<void***>(object); }
 
 void Install(IUnknown* factory) {
@@ -486,7 +488,6 @@ void Install(IUnknown* factory) {
     if (ok15) g_hooked_vtable.store(vtable);
     g_installed.store(ok15);
 
-    LOGI("smooth motion: %s at the first DXGI factory", NvPresentLoadedText().c_str());
     if (ok10 && ok15 && ok16 && ok24) {
         LOGI("factory hook installed on vtable %p (slots 10, 15, 16, 24)", static_cast<void*>(vtable));
     } else {
@@ -513,53 +514,89 @@ void FactoryHookInstallOnce(IUnknown* factory) {
 
 bool FactoryHookInstalled() { return g_installed.load(); }
 
+FactoryHookIsolation::FactoryHookIsolation(bool enable) {
+    if (!enable || !g_installed.load()) return;
+    void** const vtable = g_hooked_vtable.load();
+    if (!vtable) return;
+    struct SlotInfo {
+        size_t slot;
+        void* ours;   // the hook installed at startup
+        void* clean;  // its unpatched twin
+    };
+    const SlotInfo slots[4] = {
+        {kSlotCreateSwapChain, reinterpret_cast<void*>(&HookCreateSwapChain),
+         reinterpret_cast<void*>(&CleanCreateSwapChain)},
+        {kSlotCreateSwapChainForHwnd, reinterpret_cast<void*>(&HookCreateSwapChainForHwnd),
+         reinterpret_cast<void*>(&CleanCreateSwapChainForHwnd)},
+        {kSlotCreateSwapChainForCoreWindow, reinterpret_cast<void*>(&HookCreateSwapChainForCoreWindow),
+         reinterpret_cast<void*>(&CleanCreateSwapChainForCoreWindow)},
+        {kSlotCreateSwapChainForComposition, reinterpret_cast<void*>(&HookCreateSwapChainForComposition),
+         reinterpret_cast<void*>(&CleanCreateSwapChainForComposition)},
+    };
+    try {
+        for (const SlotInfo& s : slots) {
+            void* const current = vtable[s.slot];
+            if (current == s.clean) continue;
+            const std::string jump = InlineJumpTargetText(s.ours);
+            LOGI("factory isolation: vtable slot %u holds %s%s%s; this mod's own swap chain creation goes through "
+                 "an unpatched twin instead",
+                 static_cast<unsigned>(s.slot), ModuleAddressText(current).c_str(),
+                 jump.empty() ? "" : ", whose code starts with a jump to ", jump.c_str());
+            void* const previous = PatchVtableSlot(vtable, s.slot, s.clean);
+            if (!previous) {
+                LOGW("factory isolation: slot %u could not be patched", static_cast<unsigned>(s.slot));
+                continue;
+            }
+            vtable_ = vtable;
+            slots_[swapped_] = s.slot;
+            ours_[swapped_] = s.clean;
+            foreign_[swapped_] = previous;
+            ++swapped_;
+        }
+    } catch (...) {
+        LOGE("factory isolation: unexpected exception");
+    }
+}
+
+FactoryHookIsolation::~FactoryHookIsolation() {
+    if (!vtable_) return;
+    for (int i = 0; i < swapped_; ++i) {
+        // Only if the slot still holds what this scope put there; anything else is a newer hook to keep.
+        if (vtable_[slots_[i]] == ours_[i]) PatchVtableSlot(vtable_, slots_[i], foreign_[i]);
+    }
+    LOGI("factory isolation: %d slot(s) handed back; unpatched twins ran %d time(s) (CreateSwapChain %d, ForHwnd %d, "
+         "ForCoreWindow %d, ForComposition %d)",
+         swapped_, g_clean_calls[0].load() + g_clean_calls[1].load() + g_clean_calls[2].load() + g_clean_calls[3].load(),
+         g_clean_calls[0].load(), g_clean_calls[1].load(), g_clean_calls[2].load(), g_clean_calls[3].load());
+}
+
 bool ShouldProxy(const ProxyDecisionInputs& in) {
     return !in.internal_call && in.is_d3d11_device && in.is_main_window && in.bootstrap_possible && in.compat_ok &&
-           !in.streamline_shut_down && in.nvidia_adapter;
-}
-
-HagsDecision DecideHags(const LUID& luid, const AdapterHags& kmt, bool registryOn) {
-    HagsDecision d;
-    const std::string kmtSource = "D3DKMT for LUID " + LuidText(luid);
-    if (kmt.state != HagsState::Unknown) {
-        d.on = kmt.state == HagsState::On;
-        d.source = kmtSource;
-        return d;
-    }
-    d.on = registryOn;
-    d.source = "registry fallback (" + kmtSource + ": " + (kmt.reason.empty() ? "no answer" : kmt.reason) + ")";
-    return d;
-}
-
-CompatResult EvaluateChainCompat(CompatInputs inputs, const HagsDecision& hags, unsigned width, unsigned height) {
-    inputs.hags_on = hags.on;
-    CompatResult r = EvaluateCompat(inputs, width, height);
-    if (r.ok || hags.on) return r;
-    // Rule 10 is the last rule: the refusal is HAGS exactly when HAGS on passes.
-    inputs.hags_on = true;
-    if (EvaluateCompat(inputs, width, height).ok) r.reason += " (" + hags.source + ")";
-    return r;
+           !in.runtime_shut_down && in.adapter_ok;
 }
 
 std::string RenderAdapterRefusal(const RenderAdapter& adapter) {
     if (!adapter.known) return "the adapter of CSP's device is unknown (" + adapter.error + ")";
-    if (adapter.vendor_id == kNvidiaVendorId) return {};
-    char vendor[16];
-    std::snprintf(vendor, sizeof(vendor), "0x%04X", adapter.vendor_id);
-    return "CSP renders on " + adapter.description + " (vendor " + vendor +
-           "), not an NVIDIA GPU: set acs.exe to High performance in Windows Settings > System > Display > Graphics, "
-           "and check SELECT_ADAPTER in CSP's dxgi_tweaks.ini";
+    return {};
 }
 
 std::string PassThroughReason(const ProxyDecisionInputs& in, const std::string& bootstrapReason,
                               const std::string& adapterReason, const std::string& compatReason) {
     if (in.internal_call) return "internal call";
-    if (!in.is_d3d11_device) return "the device is not a D3D11 device";
+    if (!in.is_d3d11_device) {
+        // CSP's main window only gets a non-D3D11 device when OptiScaler's own
+        // frame generation (FGInput/FGOutput other than auto) moved the swap
+        // chain to D3D12. Name that cause and the fix on the panel and in the log.
+        if (in.is_main_window)
+            return "the device is not a D3D11 device; OptiScaler's own frame generation is probably on. In "
+                   "OptiScaler.ini set [FrameGen] FGInput = auto, FGOutput = auto";
+        return "the device is not a D3D11 device";
+    }
     if (!in.is_main_window) return "not the main game window (class acsW)";
     if (!in.bootstrap_possible) return bootstrapReason.empty() ? std::string("bridge not possible") : bootstrapReason;
-    // Spec 8: after slShutdown the bridge stays off for the rest of the process.
-    if (in.streamline_shut_down) return "Streamline already shut down";
-    if (!in.nvidia_adapter) return adapterReason.empty() ? std::string("not an NVIDIA adapter") : adapterReason;
+    // Spec 8: once the runtime is shut down the bridge stays off for the rest of the process.
+    if (in.runtime_shut_down) return "the frame generation runtime was shut down";
+    if (!in.adapter_ok) return adapterReason.empty() ? std::string("unusable adapter") : adapterReason;
     if (!in.compat_ok) return compatReason;
     return {};
 }
