@@ -300,7 +300,8 @@ void Run(BootstrapState* s) {
          c.fsr_flip_mv ? 1 : 0, c.fsr_async_compute ? 1 : 0);
     LOGI("config: ffx_bypass_hooks=%d amdxc_unhook=%d factory_isolate=%d fg_provider=%d (-1 = auto)",
          c.ffx_bypass_hooks ? 1 : 0, c.amdxc_unhook ? 1 : 0, c.factory_isolate ? 1 : 0, c.fg_provider);
-    LOGI("config: [debug] triple_diag=%d [experimental] triple_fg=%d", c.triple_diag ? 1 : 0, c.triple_fg ? 1 : 0);
+    LOGI("config: [debug] triple_diag=%d [experimental] triple_fg=%d msaa=%d", c.triple_diag ? 1 : 0,
+         c.triple_fg ? 1 : 0, c.msaa ? 1 : 0);
     for (const auto& w : c.warnings) LOGW("config: %s", w.c_str());
 
     LogAdapters();
@@ -311,7 +312,12 @@ void Run(BootstrapState* s) {
     s->compat = ReadCompatInputs(s->game_dir, s->docs_ac_dir);
     s->compat.triple_diag = c.triple_diag;
     s->compat.triple_fg = c.triple_fg;
+    s->compat.msaa = c.msaa;
     LogCompatInputs(s->compat);
+    if (c.msaa)
+        LOGI("msaa: [experimental] msaa=1: MSAA is let through; if the game's swap chain is multisampled it renders "
+             "into a private multisampled buffer that is resolved on every Present (video.ini AASAMPLES=%lld)",
+             s->compat.aasamples ? *s->compat.aasamples : 0LL);
     if (c.triple_fg) {
         if (c.triple_diag) {
             LOGI("triple-fg: [experimental] triple_fg=1, but [debug] triple_diag=1 wins: frame generation stays off "
@@ -369,6 +375,7 @@ void Run(BootstrapState* s) {
             XeFgOptions xo;
             xo.depthInverted = c.xefg_depth_inverted;
             xo.mvJittered = c.xefg_mv_jittered;
+            xo.unlock = c.xefg_unlock;
             // The chain is created for up to 4X (3 generated frames): the panel's 2X/3X/4X buttons switch within
             // it without a new chain, and the library lowers this to what it allows.
             xo.maxGenerated = 3;

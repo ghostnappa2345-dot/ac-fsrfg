@@ -1,5 +1,61 @@
 # Changelog
 
+## [0.2.6]
+
+### Added
+- **XeFG 3X and 4X on a Radeon without a second mod doing the unlocking: `xefg_unlock=1` in `ac-fsrfg.ini`
+  (default).** Intel's `libxess_fg.dll` allows one generated frame (2X) on a GPU that is not Intel's.
+  OptiScaler patches the neighbouring `libxell.dll` but not `libxess_fg.dll` unless OptiScaler itself runs XeFG
+  (`FGOutput = XeFG`), so with this mod's XeFG backend the library still reported 1 and 3X and 4X stayed off. The
+  mod now changes four places in the code of the `libxess_fg.dll` it loaded, in memory only (the file on disk is
+  not touched), the same kind of change OptiScaler and the XeFGUnlock plugin make. It only does so for the build
+  it knows (1.3.1.78, PE time stamp `0x69CB0F4D`, image size `0x15ED000`) and only while every one of those
+  places still holds the original code; a mixed or unknown state changes nothing. Every change is read back and
+  undone if it did not stick. `bridge.log` lines starting `xefg: unlock:` say what happened. On an RX 9060 XT
+  the log then shows `the library allows 3 generated frame(s) per real one (up to 4X)` and `fg_mult=4` with no
+  failed frames and no stalls.
+
+### Changed
+- The log line and the window text that said OptiScaler patches `libxess_fg.dll` when it loads it are replaced
+  by the actual reason 3X and 4X are off (unlock switched off, unknown build, code already modified, unlock
+  failed).
+- The `[experimental] msaa=1` start-up line and the README say that the private multisampled buffer exists
+  when the game's swap chain really is multisampled, not always.
+
+### Known
+- Above 2X the mod does not space the generated frames the way OptiScaler's XeFG output does, so 3X and 4X can
+  look less even than 2X. Not measured yet.
+
+## [0.2.5]
+
+### Added
+- **[Experimental, off by default] MSAA: `[experimental] msaa=1` in `ac-fsrfg.ini`.** MSAA makes the game's swap
+  chain a multisampled one, which a flip-model chain cannot be, so the bridge used to refuse it ("MSAA is on").
+  With `msaa=1` the compat rule lets it through, the game's `CreateSwapChain` of the main window (legacy, with
+  samples) goes to the proxy like a `CreateSwapChainForHwnd` chain, the hidden chain gives the game a private
+  multisampled buffer 0 (the flip chain stays single-sampled and unused), and the presenter resolves it with
+  `ResolveSubresource` into the shared texture instead of `CopyResource`. Multisampled depth or motion vectors in
+  CSP's DLSS call are still refused ("MSAA sources are not supported"), and the log says so. Written without a
+  way to run the game: untested.
+
+### Changed
+- The "MSAA is on" reason now names `msaa=1` as the other way out.
+
+## [0.2.4]
+
+### Fixed
+- **Frame generation never started on some setups: `ffxCreateContext(frame generation) returned
+  FFX_API_RETURN_ERROR_PARAMETER (6)` with `fg_provider=auto`.** Reported on an RX 9060 XT (driver 32.0.31044.16,
+  FidelityFX DLLs from OptiScaler's folder) where the SDK listed the providers `4.0.1` and `3.1.6`: its own choice
+  was refused and `fg_provider=1` (3.1.6) worked. With `fg_provider=auto` the other providers are now tried one
+  by one when the SDK's own choice fails, the first one that works is used (and remembered for the next context),
+  and `bridge.log` says so. A provider set by number in the ini is still used alone, as before.
+
+### Changed
+- `bridge.log` now names the provider each frame generation context really uses (`fsr: frame generation provider in
+  use: id 0x... '4.0.2'`), also with `fg_provider=auto`, and every failed try.
+- README, `ac-fsrfg.ini` and the install guide describe the error 6 case.
+
 ## [0.2.3]
 
 ### Changed
@@ -9,6 +65,9 @@
   the CSP app's description and the first lines of `bridge.log`.
 - README: the status note no longer says "untested on real hardware"; it names the cards the mod has run on.
 - The source is published as a GitHub fork of the original repository (GPL-3.0, as before).
+- **README redesigned and an install guide added.** A banner and button row at the top (the layout follows the
+  original's README), a Russian README, and `docs/INSTALL.md` / `docs/INSTALL.ru.md`: the original's install guide
+  adapted for this fork (OptiScaler as `WINMM.dll`, `install.bat`, the Content Manager settings, the common problems).
 - No change to how frame generation works.
 
 ## [0.2.2]

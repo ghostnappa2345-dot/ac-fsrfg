@@ -79,11 +79,11 @@ CompatResult EvaluateCompat(const CompatInputs& in, unsigned swapWidth, unsigned
     if (in.hdr_enabled == 1) return Refuse("HDR output is not supported");
     if (in.fsr_active.value_or(0) != 1 || in.fsr_old_implementation.value_or(0) != 3)
         return Refuse("CSP upscaler is not DLSS (need [FSR] ACTIVE=1, OLD_IMPLEMENTATION=3)");
-    if (in.aasamples && *in.aasamples > 1)
+    if (in.aasamples && *in.aasamples > 1 && !in.msaa)
         return Refuse("MSAA is on: AASAMPLES=" + std::to_string(*in.aasamples) + " in " +
                       (in.video_ini_path.empty() ? std::string("video.ini") : in.video_ini_path) +
                       " (read at game start); set Anti-aliasing to Off in Content Manager > Settings > Assetto Corsa > "
-                      "Video");
+                      "Video, or try [experimental] msaa=1 in ac-fsrfg.ini");
     // Triple-screen mode with [debug] triple_diag=1 goes on to the next
     // rules: the diagnostics of triple_diag.h.
     if (in.camera_mode && !EqualsNoCase(*in.camera_mode, "DEFAULT") &&

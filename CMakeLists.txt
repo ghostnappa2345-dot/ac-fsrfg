@@ -1,6 +1,6 @@
 # ac-fsrfg is a fork of ac-dlssg by flopsy2iqq (GPL-3.0): https://github.com/flopsy2iqq/ac-dlssg
 cmake_minimum_required(VERSION 3.24)
-project(ac_fsrfg VERSION 0.2.3 LANGUAGES CXX)
+project(ac_fsrfg VERSION 0.2.6 LANGUAGES CXX)
 
 # ac-fsrfg: AMD FSR frame generation for Assetto Corsa (DX11 + Custom Shaders Patch).
 # A port of ac-dlssg 1.3.0 by flopsy2iqq (GPL-3.0): the DX11 -> DX12 bridge is kept, the NVIDIA
@@ -91,6 +91,7 @@ add_library(ac-fsrfg SHARED
     src/gpu_timers.cpp
     src/ffx_runtime.cpp
     src/xefg_runtime.cpp
+    src/xefg_unlock.cpp
     src/d3d12_presenter.cpp
     src/proxy_swapchain.cpp
     src/camera_channel.cpp

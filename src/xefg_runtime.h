@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "fg_backend.h"
+#include "xefg_unlock.h"
 
 namespace acdb {
 
@@ -41,6 +42,8 @@ struct XeFgOptions {
     // DLSS inputs are only known after the chain exists, so they are settings):
     bool depthInverted = false;  // xefg_depth_inverted
     bool mvJittered = false;     // xefg_mv_jittered
+    // Lift Intel's one-generated-frame limit in libxess_fg.dll's memory (xefg_unlock, xefg_unlock.h).
+    bool unlock = true;
     // The most generated frames to ask for (1 = 2X, 3 = 4X).
     uint32_t maxGenerated = 3;
 };
@@ -121,6 +124,8 @@ private:
     HMODULE fg_module_ = nullptr;
     HMODULE ll_module_ = nullptr;
     bool fg_preloaded_ = false;  // libxess_fg.dll was already in the process (OptiScaler's)
+    XeFgUnlockResult unlock_ = XeFgUnlockResult::Disabled;
+    std::string unlock_why_;
     bool ll_preloaded_ = false;
 
     void* ctx_ = nullptr;   // xefg_swapchain_handle_t

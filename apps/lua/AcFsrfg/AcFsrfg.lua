@@ -377,8 +377,8 @@ local TEXT_VSYNC = 'VSync is not available with frame generation here: presentin
   .. ' window stays tear-free).'
 local TEXT_RESTART = 'Restart the game to apply'
 local TEXT_MULT_UNSUPPORTED = 'AMD FSR frame generation is 2X only: one generated frame between two real ones'
-local TEXT_MULT_UNSUPPORTED_XEFG = 'This Intel XeFG library makes one generated frame (2X); 3X and 4X need a patched'
-  .. ' libxess_fg.dll (OptiScaler loads one)'
+local TEXT_MULT_UNSUPPORTED_XEFG = 'XeFG makes 2X only here: 3X and 4X need libxess_fg.dll 1.3.1.78 and xefg_unlock=1'
+  .. ' (bridge.log says why)'
 -- The frame generation libraries (PanelBackend): 1 AMD FSR, 2 Intel XeFG.
 local BACKEND_LABELS = { [1] = 'AMD FSR###fgBackend1', [2] = 'Intel XeFG###fgBackend2' }
 local BACKEND_TEXTS = { [1] = 'AMD FSR', [2] = 'Intel XeFG' }

@@ -40,6 +40,9 @@ struct CompatInputs {
     // config): triple-screen mode is let through for experimental frame
     // generation on flat triple screens.
     bool triple_fg = false;
+    // ac-fsrfg.ini [experimental] msaa=1 (the bootstrap sets it from the config): AASAMPLES > 1 is let through;
+    // the proxy resolves the game's multisampled buffer 0 on every Present.
+    bool msaa = false;
 };
 
 struct CompatResult {
@@ -53,7 +56,7 @@ struct CompatResult {
 //  3. hdr_enabled == 1                 -> "HDR output is not supported"
 //  4. fsr_active != 1 or fsr_old_implementation != 3 (missing counts as 0)
 //                                      -> "CSP upscaler is not DLSS (need [FSR] ACTIVE=1, OLD_IMPLEMENTATION=3)"
-//  5. aasamples > 1                    -> "MSAA is on: AASAMPLES=<n> in <video_ini_path, else video.ini> (read at
+//  5. aasamples > 1 (unless msaa)      -> "MSAA is on: AASAMPLES=<n> in <video_ini_path, else video.ini> (read at
 //                                         game start); set Anti-aliasing to Off in Content Manager > Settings >
 //                                         Assetto Corsa > Video" (in every DLSS mode, not only DLAA)
 //  6. camera_mode present and not DEFAULT (case-insensitive), and not TRIPLE

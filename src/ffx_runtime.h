@@ -139,6 +139,7 @@ private:
     bool bypass_hooks_ = true;
     bool restore_amdxc_ = true;
     int provider_index_ = -1;
+    int working_provider_ = -1;  // with fg_provider=auto: the provider that worked after the SDK's choice failed
     void* raw_fn_[5] = {};      // the exports as GetProcAddress gave them
     void ApplyHookBypass();
     void RestoreAmdxcHooks();  // puts the AMD driver's AmdExtD3DCreateInterface back to its original code     // idempotent; re-checks the exports each call

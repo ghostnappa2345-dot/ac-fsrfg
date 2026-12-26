@@ -500,12 +500,16 @@ bool FfxRuntime::CreateSwapChain(ID3D12CommandQueue* queue, IDXGIFactory* factor
 namespace {
 
 // The provider versions of frame generation the SDK offers on this device (FSR 4's ML frame generation, FSR 3.1's,
-// ...), logged with AMD's names. With index >= 0 the n-th is chosen: *override gets its id and *use is set.
-void ChooseFrameGenerationProvider(PfnFfxQuery query, ID3D12Device* device, int index, ffxOverrideVersion* override,
-                                   bool* use) {
-    *use = false;
-    static std::atomic<int> budget{4};
-    const bool say = budget.fetch_sub(1) > 0;
+// ...) with AMD's names.
+struct ProviderList {
+    uint64_t count = 0;
+    uint64_t ids[16] = {};
+    const char* names[16] = {};
+    const char* Name(uint64_t i) const { return i < count && names[i] ? names[i] : "?"; }
+};
+
+// Fills *out and, with `say`, logs the list. False when the SDK offers none to choose from.
+bool QueryFrameGenerationProviders(PfnFfxQuery query, ID3D12Device* device, ProviderList* out, bool say) {
     uint64_t count = 0;
     ffxQueryDescGetVersions q{};
     q.header.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
@@ -516,33 +520,23 @@ void ChooseFrameGenerationProvider(PfnFfxQuery query, ID3D12Device* device, int 
     if (rc != FFX_API_RETURN_OK || count == 0 || count > 16) {
         if (say) LOGI("fsr: frame generation providers: query returned %s, %llu version(s)", FfxResultName(rc),
                       static_cast<unsigned long long>(count));
-        return;
+        return false;
     }
     uint64_t cap = count;
-    uint64_t ids[16] = {};
-    const char* names[16] = {};
     q.outputCount = &cap;
-    q.versionIds = ids;
-    q.versionNames = names;
+    q.versionIds = out->ids;
+    q.versionNames = out->names;
     rc = query(nullptr, &q.header);
     if (rc != FFX_API_RETURN_OK) {
         if (say) LOGI("fsr: frame generation providers: names query returned %s", FfxResultName(rc));
-        return;
+        return false;
     }
+    out->count = cap < 16 ? cap : 16;
     if (say)
-        for (uint64_t i = 0; i < cap && i < 16; ++i)
+        for (uint64_t i = 0; i < out->count; ++i)
             LOGI("fsr: frame generation provider [%llu] id 0x%llX '%s'", static_cast<unsigned long long>(i),
-                 static_cast<unsigned long long>(ids[i]), names[i] ? names[i] : "?");
-    if (index < 0) return;
-    if (static_cast<uint64_t>(index) >= cap) {
-        LOGW("fsr: fg_provider=%d: the SDK lists %llu provider version(s); using its choice", index,
-             static_cast<unsigned long long>(cap));
-        return;
-    }
-    override->header.type = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
-    override->versionId = ids[index];
-    *use = true;
-    LOGI("fsr: fg_provider=%d: frame generation uses provider [%d] '%s'", index, index, names[index] ? names[index] : "?");
+                 static_cast<unsigned long long>(out->ids[i]), out->Name(i));
+    return true;
 }
 
 }  // namespace
@@ -574,22 +568,97 @@ bool FfxRuntime::EnsureContext(ID3D12Device* device, IDXGISwapChain4* chain, con
     ffxCreateBackendDX12Desc backend{};
     backend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
     backend.device = device;
-    ffxOverrideVersion providerOverride{};
-    bool useProvider = false;
-    ChooseFrameGenerationProvider(api_->fn.Query, device, provider_index_, &providerOverride, &useProvider);
-    if (useProvider) {
-        create.header.pNext = &providerOverride.header;
-        providerOverride.header.pNext = &version.header;
+
+    static std::atomic<int> listBudget{4};
+    ProviderList providers;
+    const bool listed =
+        QueryFrameGenerationProviders(api_->fn.Query, device, &providers, listBudget.fetch_sub(1) > 0);
+
+    // The providers to try, in order; -1 = the SDK's own choice. With fg_provider=auto the others follow the SDK's
+    // choice (or the one that worked before), because on some setups the SDK's choice is refused: an older
+    // frame generation DLL from OptiScaler's folder or an older driver can make ffxCreateContext return
+    // FFX_API_RETURN_ERROR_PARAMETER for it while the next provider works. A provider set in the ini is used alone.
+    int order[18];
+    int tries = 0;
+    auto add = [&](int idx) {
+        for (int i = 0; i < tries; ++i)
+            if (order[i] == idx) return;
+        order[tries++] = idx;
+    };
+    if (provider_index_ >= 0) {
+        if (listed && static_cast<uint64_t>(provider_index_) < providers.count) {
+            add(provider_index_);
+        } else {
+            LOGW("fsr: fg_provider=%d: the SDK lists %llu provider version(s); using its choice", provider_index_,
+                 static_cast<unsigned long long>(providers.count));
+            add(-1);
+        }
     } else {
-        create.header.pNext = &version.header;
+        if (listed && working_provider_ >= 0 && static_cast<uint64_t>(working_provider_) < providers.count)
+            add(working_provider_);
+        add(-1);
+        if (listed)
+            for (uint64_t i = 0; i < providers.count; ++i) add(static_cast<int>(i));
     }
-    version.header.pNext = &backend.header;
+
     ffxContext ctx = nullptr;
-    const ffxReturnCode_t rc = api_->fn.CreateContext(&ctx, &create.header, nullptr);
-    if (rc != FFX_API_RETURN_OK || !ctx) {
-        Fail(error, Fmt("ffxCreateContext(frame generation)", rc));
+    ffxReturnCode_t firstRc = FFX_API_RETURN_OK;
+    int usedProvider = -2;
+    for (int t = 0; t < tries; ++t) {
+        const int idx = order[t];
+        ffxOverrideVersion providerOverride{};
+        if (idx >= 0) {
+            providerOverride.header.type = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
+            providerOverride.versionId = providers.ids[idx];
+            create.header.pNext = &providerOverride.header;
+            providerOverride.header.pNext = &version.header;
+        } else {
+            create.header.pNext = &version.header;
+        }
+        version.header.pNext = &backend.header;
+        ctx = nullptr;
+        const ffxReturnCode_t rc = api_->fn.CreateContext(&ctx, &create.header, nullptr);
+        if (rc == FFX_API_RETURN_OK && ctx) {
+            usedProvider = idx;
+            break;
+        }
+        ctx = nullptr;
+        if (t == 0) firstRc = rc;
+        if (provider_index_ >= 0) {
+            LOGI("fsr: fg_provider=%d: frame generation provider [%d] '%s' failed: %s", provider_index_, idx,
+                 idx >= 0 ? providers.Name(static_cast<uint64_t>(idx)) : "SDK's choice", FfxResultName(rc));
+        } else if (tries > 1) {
+            if (idx >= 0)
+                LOGW("fsr: frame generation context with provider [%d] '%s' failed: %s", idx,
+                     providers.Name(static_cast<uint64_t>(idx)), FfxResultName(rc));
+            else
+                LOGW("fsr: frame generation context with the SDK's own choice of provider failed: %s; trying the "
+                     "other providers", FfxResultName(rc));
+        }
+    }
+    if (usedProvider == -2) {
+        std::string text = Fmt("ffxCreateContext(frame generation)", static_cast<uint32_t>(firstRc));
+        if (tries > 1) text += " (every provider tried; see bridge.log)";
+        Fail(error, text);
         errors_.fetch_add(1);
         return false;
+    }
+    if (usedProvider >= 0 && provider_index_ < 0) {
+        // Remembered, so the next context (a new resolution, new flags) starts with the one that works.
+        const bool changed = working_provider_ != usedProvider;
+        working_provider_ = usedProvider;
+        if (changed)
+            LOGW("fsr: frame generation uses provider [%d] '%s' because the SDK's own choice failed. Set fg_provider=%d "
+                 "in ac-fsrfg.ini to skip the failed try.", usedProvider, providers.Name(static_cast<uint64_t>(usedProvider)),
+                 usedProvider);
+    }
+    {
+        ffxQueryGetProviderVersion inUse{};
+        inUse.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
+        const ffxReturnCode_t qrc = api_->fn.Query(&ctx, &inUse.header);
+        if (qrc == FFX_API_RETURN_OK && inUse.versionName)
+            LOGI("fsr: frame generation provider in use: id 0x%llX '%s'", static_cast<unsigned long long>(inUse.versionId),
+                 inUse.versionName);
     }
     fg_ctx_ = ctx;
     key_ = key;

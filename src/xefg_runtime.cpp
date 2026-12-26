@@ -205,6 +205,15 @@ bool XeFgRuntime::Init(const std::vector<std::wstring>& dirs, const XeFgOptions&
     };
     fg_module_ = find(kFgName, &fg_preloaded_);
     if (!fg_module_) return fail("libxess_fg.dll was not found (not loaded by OptiScaler, not in OptiScaler\\ or ac-fsrfg\\xess\\)");
+    // Intel's library reports one generated frame (2X) on a GPU that is not Intel's. Lift that in memory now,
+    // before any context exists, unless OptiScaler or a plugin did already (the bytes tell).
+    if (options_.unlock) {
+        unlock_ = UnlockXeFgProvider(fg_module_, &unlock_why_);
+    } else {
+        unlock_ = XeFgUnlockResult::Disabled;
+        unlock_why_ = "xefg_unlock=0";
+        LOGI("xefg: unlock: xefg_unlock=0: libxess_fg.dll is used as it is");
+    }
     ll_module_ = find(kLlName, &ll_preloaded_);
     if (!ll_module_) return fail("libxell.dll was not found (XeFG needs Intel's low latency library next to libxess_fg.dll)");
 
@@ -346,8 +355,24 @@ bool XeFgRuntime::CreateSwapChain(ID3D12CommandQueue* queue, IDXGIFactory* facto
     LOGI("xefg: the library allows %u generated frame(s) per real one (up to %uX); using at most %u", allowed, allowed + 1,
          max_);
     if (allowed < 2) {
-        LOGI("xefg: 3X and 4X need a libxess_fg.dll that lifts Intel's limit of one generated frame on a non-Intel GPU "
-             "(OptiScaler patches one when it loads it)");
+        switch (unlock_) {
+            case XeFgUnlockResult::Disabled:
+                LOGI("xefg: 3X and 4X are off: Intel limits a non-Intel GPU to one generated frame and xefg_unlock=0 "
+                     "keeps the bridge from lifting that (set xefg_unlock=1)");
+                break;
+            case XeFgUnlockResult::UnknownBuild:
+            case XeFgUnlockResult::Mismatch:
+            case XeFgUnlockResult::Failed:
+                LOGI("xefg: 3X and 4X are off: Intel limits a non-Intel GPU to one generated frame and the bridge could "
+                     "not lift that in this libxess_fg.dll (%s); use the 1.3.1.78 copy that comes with OptiScaler",
+                     unlock_why_.c_str());
+                break;
+            default:
+                LOGI("xefg: 3X and 4X are off: the library still reports one generated frame after the unlock (%s); "
+                     "please send this log",
+                     unlock_why_.c_str());
+                break;
+        }
     }
 
     // 4. The proxy swap chain on the game window.

@@ -63,6 +63,10 @@ struct Config {
     // vector conventions are settings here (Assetto Corsa: depth not inverted, motion vectors not jittered).
     bool xefg_depth_inverted = false;  // xefg_depth_inverted=0|1
     bool xefg_mv_jittered = false;     // xefg_mv_jittered=0|1
+    // Intel's libxess_fg.dll allows one generated frame (2X) on a GPU that is not Intel's. With this on, the
+    // bridge lifts that limit itself in the library's memory (the file is not changed), for the one build it
+    // knows byte for byte, when OptiScaler or a plugin has not done it already (xefg_unlock.h).
+    bool xefg_unlock = true;  // xefg_unlock=0|1
     // AMD frame generation inputs (spec 6.7). NGX's jitter reaches AMD's API
     // negated, as in AMD's reference sample (fsr_jitter_sign=-1); 1 passes it
     // as NGX gives it. fsr_flip_mv negates the motion vector scale: try it
@@ -73,8 +77,9 @@ struct Config {
     bool fsr_async_compute = false; // fsr_async_compute=0|1
     // Another mod (OptiScaler) can put detours on the ffx* exports of the FidelityFX loader this mod shares with
     // it. ffx_bypass_hooks=1 (default) makes this mod call the original code instead of going through them.
-    // fg_provider picks the frame generation provider version of the SDK: auto = its choice, 0, 1, 2 ... = the
-    // n-th version of the list that bridge.log prints when frame generation starts (with AMD's own names).
+    // fg_provider picks the frame generation provider version of the SDK: auto = its choice and, when the SDK
+    // refuses that one, the other providers in order; 0, 1, 2 ... = only the n-th version of the list that
+    // bridge.log prints when frame generation starts (with AMD's own names).
     bool ffx_bypass_hooks = true;  // ffx_bypass_hooks=0|1
     // amdxc_unhook=1 (default): when another mod (OptiScaler) has a detour on the AMD driver's
     // AmdExtD3DCreateInterface, the original code is put back before the frame generation context
@@ -103,6 +108,10 @@ struct Config {
     // camera for the whole frame of flat, symmetric screens; triple_diag=1
     // wins and keeps frame generation off.
     bool triple_fg = false;  // [experimental] triple_fg=0|1
+    // MSAA (video.ini AASAMPLES > 1): the game's swap chain has samples, which a flip-model chain cannot have.
+    // With msaa=1 the proxy gives the game a private multisampled buffer 0 and resolves it into the shared
+    // texture on every Present, and compat no longer refuses MSAA. Untested in the wild; off by default.
+    bool msaa = false;  // [experimental] msaa=0|1
     std::vector<std::string> warnings;    // human-readable parse problems
 };
 

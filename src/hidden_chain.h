@@ -27,8 +27,11 @@ public:
                                                std::string* error);
     ~HiddenChain();  // releases the chain, then closes the window thread
 
-    // Buffer 0, owned by this object (not AddRef'd). Never null after Create.
-    ID3D11Texture2D* Buffer0() const { return buffer0_.Get(); }
+    // Buffer 0, owned by this object (not AddRef'd). Never null after Create. With a multisampled game chain
+    // (MSAA, [experimental] msaa=1) it is a private multisampled texture of the game's SampleDesc, which the
+    // flip-model chain cannot have; the chain itself is then single-sampled and unused.
+    ID3D11Texture2D* Buffer0() const { return msaa_buffer_ ? msaa_buffer_.Get() : buffer0_.Get(); }
+    bool Multisampled() const { return msaa_buffer_ != nullptr; }
     HWND Window() const { return hwnd_; }
 
     // Releases the buffer reference, calls ResizeBuffers(2, w, h, format, 0)
@@ -38,6 +41,11 @@ public:
 
 private:
     HiddenChain() = default;
+    // (Re)creates msaa_buffer_ for samples_ at the given size; false and *err when the device cannot.
+    bool CreateMsaaBuffer(UINT width, UINT height, DXGI_FORMAT format, std::string* err);
+    Microsoft::WRL::ComPtr<ID3D11Device> device_;
+    DXGI_SAMPLE_DESC samples_{1, 0};
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> msaa_buffer_;
     std::thread thread_;
     DWORD thread_id_ = 0;
     HWND hwnd_ = nullptr;

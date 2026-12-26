@@ -160,6 +160,46 @@ std::string HrError(const char* what, HRESULT hr) {
 
 }  // namespace
 
+bool HiddenChain::CreateMsaaBuffer(UINT width, UINT height, DXGI_FORMAT format, std::string* err) {
+    msaa_buffer_.Reset();
+    if (!device_ || samples_.Count < 2) return true;
+    UINT support = 0;
+    HRESULT hr = device_->CheckFormatSupport(format, &support);
+    constexpr UINT kNeeded = D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET | D3D11_FORMAT_SUPPORT_MULTISAMPLE_RESOLVE;
+    if (FAILED(hr) || (support & kNeeded) != kNeeded) {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "hidden chain: format %d cannot be a multisampled render target that resolves",
+                      static_cast<int>(format));
+        *err = buf;
+        return false;
+    }
+    UINT levels = 0;
+    hr = device_->CheckMultisampleQualityLevels(format, samples_.Count, &levels);
+    if (FAILED(hr) || levels <= samples_.Quality) {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "hidden chain: the device has no %ux multisampling (quality %u) for format %d",
+                      samples_.Count, samples_.Quality, static_cast<int>(format));
+        *err = buf;
+        return false;
+    }
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = width;
+    td.Height = height;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = format;
+    td.SampleDesc = samples_;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    hr = device_->CreateTexture2D(&td, nullptr, &msaa_buffer_);
+    if (FAILED(hr) || !msaa_buffer_) {
+        msaa_buffer_.Reset();
+        *err = HrError("hidden multisampled CreateTexture2D", FAILED(hr) ? hr : E_POINTER);
+        return false;
+    }
+    return true;
+}
+
 std::unique_ptr<HiddenChain> HiddenChain::Create(IDXGIFactory2* factory, ID3D11Device* device,
                                                  const DXGI_SWAP_CHAIN_DESC1& gameDesc, std::string* error) {
     std::string err;
@@ -177,7 +217,11 @@ std::unique_ptr<HiddenChain> HiddenChain::Create(IDXGIFactory2* factory, ID3D11D
                 desc.Height = gameDesc.Height;
                 desc.Format = gameDesc.Format;
                 desc.Stereo = FALSE;
-                desc.SampleDesc = gameDesc.SampleDesc;
+                // A flip-model chain cannot be multisampled. With MSAA the chain stays single-sampled (it is never
+                // presented) and buffer 0 is a private multisampled texture (CreateMsaaBuffer below).
+                self->samples_ = gameDesc.SampleDesc;
+                self->device_ = device;
+                desc.SampleDesc = gameDesc.SampleDesc.Count > 1 ? DXGI_SAMPLE_DESC{1, 0} : gameDesc.SampleDesc;
                 desc.BufferUsage = gameDesc.BufferUsage;
                 desc.BufferCount = 2;
                 desc.Scaling = DXGI_SCALING_STRETCH;
@@ -213,10 +257,15 @@ std::unique_ptr<HiddenChain> HiddenChain::Create(IDXGIFactory2* factory, ID3D11D
                     if (SUCCEEDED(hr) && !self->buffer0_) hr = E_POINTER;
                     if (FAILED(hr)) err = HrError("hidden GetBuffer(0)", hr);
                 }
+                if (SUCCEEDED(hr) && !self->CreateMsaaBuffer(desc.Width, desc.Height, desc.Format, &err)) hr = E_FAIL;
                 if (SUCCEEDED(hr)) {
                     LOGI("hidden chain created: %ux%u format %d usage 0x%X hwnd %p", desc.Width, desc.Height,
                          static_cast<int>(desc.Format), static_cast<unsigned>(desc.BufferUsage),
                          static_cast<void*>(self->hwnd_));
+                    if (self->Multisampled())
+                        LOGI("msaa: the game's chain has %u samples (quality %u): it renders into a private "
+                             "multisampled buffer 0 that is resolved into the shared texture on every Present",
+                             self->samples_.Count, self->samples_.Quality);
                     return self;
                 }
             }
@@ -238,6 +287,7 @@ std::unique_ptr<HiddenChain> HiddenChain::Create(IDXGIFactory2* factory, ID3D11D
 }
 
 HiddenChain::~HiddenChain() {
+    msaa_buffer_.Reset();
     buffer0_.Reset();
     // The chain's final release may still message the window, which the
     // thread keeps pumping until WM_QUIT below.
@@ -265,6 +315,7 @@ HRESULT HiddenChain::Resize(UINT width, UINT height, DXGI_FORMAT format) {
     try {
         if (!chain_) return DXGI_ERROR_INVALID_CALL;
         buffer0_.Reset();
+        const bool wasMultisampled = msaa_buffer_ != nullptr;
         HRESULT hr = chain_->ResizeBuffers(2, width, height, format, 0);
         if (FAILED(hr))
             LOGE("hidden chain: ResizeBuffers(%u, %u, %d) failed: 0x%08lX", width, height, static_cast<int>(format),
@@ -275,6 +326,14 @@ HRESULT HiddenChain::Resize(UINT width, UINT height, DXGI_FORMAT format) {
         if (FAILED(get)) {
             LOGE("hidden chain: GetBuffer(0) after resize failed: 0x%08lX", static_cast<unsigned long>(get));
             if (SUCCEEDED(hr)) hr = get;
+        }
+        if (SUCCEEDED(hr) && wasMultisampled) {
+            // The game's old buffer 0 lives on until it lets go of its views; a new one follows the new size.
+            std::string err;
+            if (!CreateMsaaBuffer(width, height, format, &err)) {
+                LOGE("hidden chain: %s", err.c_str());
+                hr = E_FAIL;
+            }
         }
         if (SUCCEEDED(hr)) LOGD("hidden chain resized: %ux%u format %d", width, height, static_cast<int>(format));
         return hr;

@@ -250,6 +250,7 @@ struct D3D12Presenter::Impl {
     std::atomic<HRESULT> last_device_error{S_OK};
     std::atomic<HRESULT> last_present_hr{S_OK};
     bool warned_source = false;
+    bool logged_resolve = false;  // the MSAA resolve was logged once
     bool warned_present = false;
 
     // AMD frame generation (the FidelityFX runtime); nullptr is the plain
@@ -1574,7 +1575,19 @@ HRESULT D3D12Presenter::Impl::Deliver(D3D12Presenter& self, ID3D11DeviceContext*
     }
     if (SourceMatches(source)) {
         timer11.Begin(ctx);
-        ctx->CopyResource(shared11.Get(), source);
+        D3D11_TEXTURE2D_DESC srcDesc{};
+        source->GetDesc(&srcDesc);
+        if (srcDesc.SampleDesc.Count > 1) {
+            // MSAA ([experimental] msaa=1): the game's buffer 0 is multisampled; the resolve writes the shared texture.
+            if (!logged_resolve) {
+                logged_resolve = true;
+                LOGI("msaa: resolving the game's %ux multisampled buffer into the shared texture on every Present",
+                     srcDesc.SampleDesc.Count);
+            }
+            ctx->ResolveSubresource(shared11.Get(), 0, source, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+        } else {
+            ctx->CopyResource(shared11.Get(), source);
+        }
         timer11.End(ctx);
     } else {
         ++stats_uncopied;
@@ -1943,7 +1956,8 @@ bool D3D12Presenter::Impl::SourceMatches(ID3D11Texture2D* source) {
     source->GetDesc(&sd);
     // CopyResource needs identical sizes and one typeless family; anything
     // else would be dropped by the runtime, so the frame keeps stale content.
-    const bool ok = sd.Width == width && sd.Height == height && sd.SampleDesc.Count == 1 && sd.MipLevels == 1 &&
+    // A multisampled source is resolved instead of copied (same size, one format family).
+    const bool ok = sd.Width == width && sd.Height == height && sd.SampleDesc.Count >= 1 && sd.MipLevels == 1 &&
                     sd.ArraySize == 1 && IsRgba8Family(sd.Format);
     if (!ok && !warned_source) {
         warned_source = true;

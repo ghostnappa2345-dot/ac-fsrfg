@@ -308,6 +308,26 @@ bool TryProxy(IDXGIFactory2* self, IUnknown* device, HWND hwnd, const DXGI_SWAP_
     return true;
 }
 
+// The legacy CreateSwapChain description as the DXGI 1.2 pair the proxy takes.
+void LegacyToDesc1(const DXGI_SWAP_CHAIN_DESC& d, DXGI_SWAP_CHAIN_DESC1* out, DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fs) {
+    *out = {};
+    out->Width = d.BufferDesc.Width;
+    out->Height = d.BufferDesc.Height;
+    out->Format = d.BufferDesc.Format;
+    out->SampleDesc = d.SampleDesc;
+    out->BufferUsage = d.BufferUsage;
+    out->BufferCount = d.BufferCount;
+    out->Scaling = DXGI_SCALING_STRETCH;
+    out->SwapEffect = d.SwapEffect;
+    out->AlphaMode = DXGI_ALPHA_MODE_UNSPECIFIED;
+    out->Flags = d.Flags;
+    *fs = {};
+    fs->RefreshRate = d.BufferDesc.RefreshRate;
+    fs->ScanlineOrdering = d.BufferDesc.ScanlineOrdering;
+    fs->Scaling = d.BufferDesc.Scaling;
+    fs->Windowed = d.Windowed;
+}
+
 HRESULT STDMETHODCALLTYPE HookCreateSwapChain(IDXGIFactory* self, IUnknown* device, DXGI_SWAP_CHAIN_DESC* desc,
                                               IDXGISwapChain** swapChain) noexcept {
     const auto original = g_orig_create.load();
@@ -328,6 +348,32 @@ HRESULT STDMETHODCALLTYPE HookCreateSwapChain(IDXGIFactory* self, IUnknown* devi
         const bool mainWindow = IsMainGameWindow(hwnd);
         diag = CountDiagCall(mainWindow);
         DiagDescribeCall("CreateSwapChain (legacy)", diag, mainWindow, _ReturnAddress(), hwnd, device);
+    }
+    // [experimental] msaa=1: with MSAA the game's chain is a legacy, multisampled one. The proxy takes it like a
+    // CreateSwapChainForHwnd chain: the game renders into a private multisampled buffer 0 that is resolved on
+    // every Present. Without msaa=1 (or without samples) the legacy chain passes through as before.
+    if (external && self && desc && swapChain && hwnd && desc->SampleDesc.Count > 1 && IsMainGameWindow(hwnd) &&
+        BootstrapRunOnce().config.msaa) {
+        try {
+            ComPtr<IDXGIFactory2> factory2;
+            if (SUCCEEDED(self->QueryInterface(IID_PPV_ARGS(factory2.GetAddressOf()))) && factory2) {
+                DXGI_SWAP_CHAIN_DESC1 desc1{};
+                DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreen{};
+                LegacyToDesc1(*desc, &desc1, &fullscreen);
+                LOGI("msaa: the main window's legacy CreateSwapChain (%u samples) is handled like "
+                     "CreateSwapChainForHwnd ([experimental] msaa=1)", desc->SampleDesc.Count);
+                IDXGISwapChain1* proxy = nullptr;
+                if (TryProxy(factory2.Get(), device, hwnd, desc1, &fullscreen, &proxy)) {
+                    *swapChain = proxy;
+                    DiagDescribeResult("CreateSwapChain (legacy)", diag, S_OK, "the proxy", proxy);
+                    return S_OK;
+                }
+            } else {
+                LOGW("msaa: the factory has no IDXGIFactory2; the legacy chain passes through");
+            }
+        } catch (...) {
+            LOGE("CreateSwapChain hook: unexpected exception in the MSAA path; passing through");
+        }
     }
     const HRESULT hr = original(self, device, desc, swapChain);
     if (external) {

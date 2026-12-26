@@ -5,7 +5,7 @@ set -e
 cd "$(dirname "$0")/.."
 OUT=build; mkdir -p $OUT/obj
 FLAGS=(-target x86_64-windows-gnu -std=c++20 -O2 -fms-extensions -Wno-everything -DWIN32_LEAN_AND_MEAN -DNOMINMAX
-       -DUNICODE -D_UNICODE "-DACDB_VERSION=\"${ACDB_VERSION:-0.2.3}\"" -DACDB_RUNTIME_SHADER=1 -DACDB_PRAGMA_EXPORTS=1
+       -DUNICODE -D_UNICODE "-DACDB_VERSION=\"${ACDB_VERSION:-0.2.6}\"" -DACDB_RUNTIME_SHADER=1 -DACDB_PRAGMA_EXPORTS=1
        -DACDB_FFX_API=1 -D_WINDOWS -Isrc -Ideps/ffx/api/include -Ideps/ffx/framegeneration/include -Ideps/xess/include)
 pids=()
 for f in src/*.cpp; do

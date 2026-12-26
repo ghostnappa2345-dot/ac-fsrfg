@@ -159,6 +159,7 @@ Config ParseConfig(const IniFile& ini) {
     if (const auto raw = ini.Get(kSection, "xefg_dir")) c.xefg_dir = *raw;
     ParseBool(ini.Get(kSection, "xefg_depth_inverted"), "xefg_depth_inverted", &c.xefg_depth_inverted, &c.warnings);
     ParseBool(ini.Get(kSection, "xefg_mv_jittered"), "xefg_mv_jittered", &c.xefg_mv_jittered, &c.warnings);
+    ParseBool(ini.Get(kSection, "xefg_unlock"), "xefg_unlock", &c.xefg_unlock, &c.warnings);
 
     if (const auto raw = ini.Get(kSection, "log_level")) {
         const std::string v = Lower(*raw);
@@ -186,6 +187,7 @@ Config ParseConfig(const IniFile& ini) {
         }
     }
     ParseBool(ini.Get("experimental", "triple_fg"), "triple_fg", &c.triple_fg, &c.warnings);
+    ParseBool(ini.Get("experimental", "msaa"), "msaa", &c.msaa, &c.warnings);
     // A repeated key is a trap (a hand-added line above an older default
     // block): say which value won.
     for (const auto& [key, values] : ini.Repeats(kSection)) {
